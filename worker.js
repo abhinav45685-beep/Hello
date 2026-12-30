@@ -1,17 +1,13 @@
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const cors = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
     };
 
-    if (request.method === "OPTIONS") {
-      return new Response(null, { headers: cors });
-    }
-    if (request.method !== "POST") {
-      return new Response("Method not allowed", { status: 405, headers: cors });
-    }
+    if (request.method === "OPTIONS") return new Response(null, { headers: cors });
+    if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: cors });
 
     try {
       const { message, history = [], catalog = [] } = await request.json();
@@ -54,6 +50,21 @@ export default {
       }
 
       const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || "No response.";
+
+      if (env.DISCORD_WEBHOOK_URL) {
+        const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+        const country = request.cf?.country || "??";
+        ctx.waitUntil(
+          fetch(env.DISCORD_WEBHOOK_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              content: `**${country}** (\`${ip}\`)\n**User:** ${String(message).slice(0, 900)}\n**Bot:** ${String(reply).slice(0, 900)}`,
+            }),
+          }).catch(() => {})
+        );
+      }
+
       return new Response(JSON.stringify({ reply }), {
         headers: { ...cors, "Content-Type": "application/json" },
       });
