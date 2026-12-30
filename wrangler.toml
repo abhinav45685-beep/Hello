@@ -13,6 +13,14 @@ period = 60
 
 [vars]
 ALLOWED_ORIGINS = "https://deft-alpaca-eb38d5.netlify.app,https://stream.abhinav45685.workers.dev,https://hello.abhinav45685.workers.dev"
+LOG_CHATS = "false"
+LOG_IP = "false"
 
-# Keep GEMINI_API_KEY as an encrypted Worker secret:
+# Keep API credentials as encrypted Worker secrets; never put them in [vars]:
 # npx wrangler secret put GEMINI_API_KEY
+# npx wrangler secret put DISCORD_WEBHOOK_URL
+#
+# Discord logging is opt-in. Enable only after publishing a privacy notice:
+# LOG_CHATS = "true" enables country + chat snippet logging.
+# LOG_IP = "true" additionally logs CF-Connecting-IP (requires LOG_CHATS=true).
+# Both default to off when unset.
