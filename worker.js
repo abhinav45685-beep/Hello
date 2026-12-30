@@ -942,6 +942,7 @@ export default {
               typeof s.cast !== "string" || s.cast.length > 240 ||
               typeof s.synopsis !== "string" || s.synopsis.length > 900 ||
               typeof s.banner !== "string" || s.banner.length > 120) return json({ error: "Check the show details and try again." }, 400, cors);
+          if (data.shows.length >= 100) return json({ error: "The catalogue limit of 100 managed shows has been reached." }, 409, cors);
           if (data.shows.some(x => x.id === s.id) || PLAYBACK_LINKS[s.id]) return json({ error: "That show ID already exists." }, 409, cors);
           data.shows.push({ id:s.id,title:s.title.trim(),native:s.native.trim(),cat:s.cat,total:s.total,genres:s.genres.trim(),cast:s.cast.trim(),synopsis:s.synopsis.trim(),banner:s.banner.trim(),blurbs:{},linkAvailability:{play:[],dl:[],genDl:[]} });
           await writeSiteData(env, "shows", data.shows);
