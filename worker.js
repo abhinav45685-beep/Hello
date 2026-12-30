@@ -978,7 +978,7 @@ export default {
           const managed = data.shows.find(x => x.id === showId);
           const builtIn = Array.isArray(data.catalogueSnapshot) ? data.catalogueSnapshot.find(x => x.id === showId) : null;
           const count = Number.isInteger(data.episodeCounts[showId]) ? data.episodeCounts[showId] : (managed?.total || builtIn?.total || 0);
-          if (!managed && !builtIn && !PLAYBACK_LINKS[showId]) return json({ error: "Show not found." }, 404, cors);
+          if (data.hiddenShows.includes(showId) || (!managed && !builtIn && !PLAYBACK_LINKS[showId])) return json({ error: "Show not found or is deleted." }, 404, cors);
           if (episode > count) return json({ error: "Episode is outside this show's range." }, 400, cors);
           for (const kind of ["play","dl","genDl"]) if (data.links[showId]?.[kind]) delete data.links[showId][kind][String(episode)];
           data.disabledLinks[showId] = data.disabledLinks[showId] || {};
@@ -993,7 +993,7 @@ export default {
           if (!/^[a-z0-9-]{2,48}$/.test(showId) || !Number.isInteger(total) || total < 1 || total > 99) return json({ error: "Episode count must be a whole number from 1 to 99." },400,cors);
           const managed = data.shows.find(x => x.id === showId);
           const builtIn = Array.isArray(data.catalogueSnapshot) ? data.catalogueSnapshot.find(x => x.id === showId) : null;
-          if (!managed && !builtIn && !PLAYBACK_LINKS[showId]) return json({ error: "Show not found." },404,cors);
+          if (data.hiddenShows.includes(showId) || (!managed && !builtIn && !PLAYBACK_LINKS[showId])) return json({ error: "Show not found or is deleted." },404,cors);
           const previous = Number.isInteger(data.episodeCounts[showId]) ? data.episodeCounts[showId] : (managed?.total || builtIn?.total || 0);
           if (total < previous) {
             for (const [kind, episodes] of Object.entries(data.links[showId] || {})) for (const key of Object.keys(episodes || {})) if (Number(key) > total) delete episodes[key];
@@ -1056,6 +1056,9 @@ export default {
           const index = data.shows.findIndex((show) => show && show.id === showId);
           const isBuiltIn = Boolean(PLAYBACK_LINKS[showId]) || (Array.isArray(data.catalogueSnapshot) && data.catalogueSnapshot.some(s => s.id === showId));
           if (index < 0 && !isBuiltIn) return json({ error: "That show was not found." }, 404, cors);
+          const activeIds = new Set([...(Array.isArray(data.catalogueSnapshot) ? data.catalogueSnapshot.map(s => s.id) : []), ...data.shows.map(s => s.id), ...Object.keys(PLAYBACK_LINKS)]);
+          for (const hiddenId of data.hiddenShows) activeIds.delete(hiddenId);
+          if (activeIds.size <= 1) return json({ error: "Keep at least one show in the public catalogue." }, 409, cors);
           if (index >= 0) data.shows.splice(index, 1);
           if (!data.hiddenShows.includes(showId)) data.hiddenShows.push(showId);
           delete data.links[showId]; delete data.disabledLinks[showId]; delete data.episodeCounts[showId];
@@ -1069,7 +1072,7 @@ export default {
               !["play","dl","genDl"].includes(kind) || typeof url !== "string" || url.length > 2048) return json({ error: "Invalid episode link details." }, 400, cors);
           const managed = data.shows.find(x=>x.id===showId);
           const builtIn = Array.isArray(data.catalogueSnapshot) ? data.catalogueSnapshot.find(x=>x.id===showId) : null;
-          const showExists = Boolean(managed || builtIn || PLAYBACK_LINKS[showId]);
+          const showExists = !data.hiddenShows.includes(showId) && Boolean(managed || builtIn || PLAYBACK_LINKS[showId]);
           const maxEpisode = Number.isInteger(data.episodeCounts[showId]) ? data.episodeCounts[showId] : (managed?.total || builtIn?.total || 99);
           if (!showExists) return json({ error: "Add the show before adding its episode links." }, 404, cors);
           if (episode > maxEpisode) return json({ error: "Increase the show episode count before adding this episode." }, 400, cors);
