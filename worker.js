@@ -971,9 +971,7 @@ export default {
         data.disabledLinks = data.disabledLinks && typeof data.disabledLinks === "object" ? data.disabledLinks : {};
         data.episodeCounts = data.episodeCounts && typeof data.episodeCounts === "object" ? data.episodeCounts : {};
         data.hiddenShows = Array.isArray(data.hiddenShows) ? data.hiddenShows : [];
-        if (body.action === "sendInboxMessage") {
-          const title = typeof body.title === "string" ? body.title.trim() : "";
-          if (body.action === "deleteEpisode") {
+        if (body.action === "deleteEpisode") {
           const showId = typeof body.showId === "string" ? body.showId.trim().toLowerCase() : "";
           const episode = Number(body.episode);
           if (!/^[a-z0-9-]{2,48}$/.test(showId) || !Number.isInteger(episode) || episode < 1 || episode > 99) return json({ error: "Invalid episode selection." }, 400, cors);
@@ -1006,7 +1004,9 @@ export default {
           await Promise.all([writeSiteData(env,"episodeCounts",data.episodeCounts),writeSiteData(env,"shows",data.shows),writeSiteData(env,"links",data.links),writeSiteData(env,"disabledLinks",data.disabledLinks)]);
           return json({ ok:true,total },200,cors);
         }
-        const message = typeof body.message === "string" ? body.message.trim() : "";
+        if (body.action === "sendInboxMessage") {
+          const title = typeof body.title === "string" ? body.title.trim() : "";
+          const message = typeof body.message === "string" ? body.message.trim() : "";
           if (title.length < 2 || title.length > 90 || message.length < 2 || message.length > 700) {
             return json({ error: "Enter a title (2–90 characters) and message (2–700 characters)." }, 400, cors);
           }
