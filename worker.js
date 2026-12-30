@@ -676,6 +676,8 @@ export class DailyBudget {
     this.sql.exec("CREATE TABLE IF NOT EXISTS daily_ai_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_site_data (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_show_requests (request_id TEXT PRIMARY KEY, recipient_hash TEXT NOT NULL, show_name TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_private_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient_hash TEXT NOT NULL, request_id TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL)");
   }
 
   async fetch(request) {
@@ -709,6 +711,25 @@ export class DailyBudget {
       if (value.length > 100000) return new Response("Value too large", { status: 413 });
       this.sql.exec("INSERT INTO streamx_site_data (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", body.key, value);
       return Response.json({ ok: true });
+    }
+    if (path === "/show-create") {
+      if (!body || typeof body.requestId !== "string" || !/^[0-9a-f-]{36}$/i.test(body.requestId) || typeof body.recipientHash !== "string" || !/^[a-f0-9]{64}$/.test(body.recipientHash) || typeof body.showName !== "string" || body.showName.length > 120 || typeof body.createdAt !== "string") return new Response("Bad request", { status: 400 });
+      this.sql.exec("INSERT INTO streamx_show_requests (request_id, recipient_hash, show_name, status, created_at) VALUES (?, ?, ?, 'pending', ?)", body.requestId, body.recipientHash, body.showName, body.createdAt);
+      return Response.json({ ok: true });
+    }
+    if (path === "/show-decide") {
+      if (!body || typeof body.requestId !== "string" || !/^[0-9a-f-]{36}$/i.test(body.requestId) || !["accepted", "rejected"].includes(body.status) || typeof body.message !== "string" || !body.message.trim() || body.message.length > 1200 || typeof body.createdAt !== "string") return new Response("Bad request", { status: 400 });
+      const rows = this.sql.exec("SELECT recipient_hash, status FROM streamx_show_requests WHERE request_id = ?", body.requestId).toArray();
+      if (!rows.length) return Response.json({ ok: false, error: "Request not found." }, { status: 404 });
+      if (rows[0].status !== "pending") return Response.json({ ok: false, error: "Already decided." }, { status: 409 });
+      this.sql.exec("UPDATE streamx_show_requests SET status = ? WHERE request_id = ? AND status = 'pending'", body.status, body.requestId);
+      this.sql.exec("INSERT INTO streamx_private_messages (recipient_hash, request_id, title, message, created_at) VALUES (?, ?, ?, ?, ?)", rows[0].recipient_hash, body.requestId, body.status === "accepted" ? "Show request accepted" : "Show request update", body.message, body.createdAt);
+      return Response.json({ ok: true });
+    }
+    if (path === "/private-list") {
+      if (!body || typeof body.recipientHash !== "string" || !/^[a-f0-9]{64}$/.test(body.recipientHash)) return new Response("Bad request", { status: 400 });
+      const rows = this.sql.exec("SELECT id, title, message, created_at FROM streamx_private_messages WHERE recipient_hash = ? ORDER BY id DESC LIMIT 50", body.recipientHash).toArray();
+      return Response.json({ messages: rows.map(row => ({ id: row.id, title: row.title, message: row.message, createdAt: row.created_at })) });
     }
     if (path === "/append") {
       if (!body || !["chat", "show"].includes(body.kind) || typeof body.payload !== "object" ||
