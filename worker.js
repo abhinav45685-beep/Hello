@@ -708,6 +708,8 @@ export class DailyBudget {
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_site_data (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_show_requests (request_id TEXT PRIMARY KEY, recipient_hash TEXT NOT NULL, show_name TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_private_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient_hash TEXT NOT NULL, request_id TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_party_rooms (room_id TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_community_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, votes INTEGER NOT NULL DEFAULT 0, reports INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0)");
   }
 
   async fetch(request) {
@@ -803,6 +805,83 @@ export class DailyBudget {
         }
         return { id: row.id, kind: row.kind, createdAt: row.created_at, payload };
       }) });
+    }
+
+    if (path === "/v2-sync") {
+      if (!body || typeof body.action !== "string") return new Response("Bad request", { status: 400 });
+      const now = Date.now();
+      this.sql.exec("DELETE FROM streamx_party_rooms WHERE expires_at <= ?", now);
+      const clean = (v, max) => typeof v === "string" ? v.replace(/[\\u0000-\\u001f\\u007f]/g, "").trim().slice(0, max) : "";
+      if (body.action === "party-create") {
+        const name = clean(body.name, 24) || "Host";
+        let roomId = "";
+        for (let i = 0; i < 5; i++) {
+          const candidate = Array.from(crypto.getRandomValues(new Uint8Array(4)), b => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[b % 32]).join("");
+          if (!this.sql.exec("SELECT room_id FROM streamx_party_rooms WHERE room_id = ?", candidate).toArray().length) { roomId = candidate; break; }
+        }
+        if (!roomId) return Response.json({ ok: false, error: "Could not create a room. Try again." }, { status: 503 });
+        const hostToken = crypto.randomUUID() + crypto.randomUUID();
+        const state = { hostToken, members: [{ id: hostToken, name }], messages: [], playback: { playing: false, position: 0, updatedAt: now }, votes: {} };
+        this.sql.exec("INSERT INTO streamx_party_rooms (room_id, state, expires_at) VALUES (?, ?, ?)", roomId, JSON.stringify(state), now + 6 * 60 * 60 * 1000);
+        return Response.json({ ok: true, roomId, memberToken: hostToken, room: { members: state.members, messages: [], playback: state.playback, votes: {} } });
+      }
+      if (body.action.startsWith("party-")) {
+        const roomId = clean(body.roomId, 8).toUpperCase();
+        const rows = this.sql.exec("SELECT state, expires_at FROM streamx_party_rooms WHERE room_id = ?", roomId).toArray();
+        if (!rows.length || rows[0].expires_at <= now) return Response.json({ ok: false, error: "Room not found or expired." }, { status: 404 });
+        const state = JSON.parse(rows[0].state);
+        const token = clean(body.memberToken, 80);
+        if (body.action === "party-join") {
+          const name = clean(body.name, 24) || "Guest";
+          let member = state.members.find(x => x.id === token);
+          if (!member) {
+            if (state.members.length >= 12) return Response.json({ ok: false, error: "This room is full (12 people max)." }, { status: 409 });
+            const id = crypto.randomUUID() + crypto.randomUUID();
+            member = { id, name }; state.members.push(member);
+          }
+          this.sql.exec("UPDATE streamx_party_rooms SET state = ?, expires_at = ? WHERE room_id = ?", JSON.stringify(state), now + 6 * 60 * 60 * 1000, roomId);
+          return Response.json({ ok: true, memberToken: member.id, room: { members: state.members, messages: state.messages, playback: state.playback, votes: state.votes } });
+        }
+        if (!state.members.some(x => x.id === token)) return Response.json({ ok: false, error: "Join this room first." }, { status: 403 });
+        if (body.action === "party-get") return Response.json({ ok: true, room: { members: state.members, messages: state.messages, playback: state.playback, votes: state.votes } });
+        if (body.action === "party-chat") {
+          const message = clean(body.message, 240);
+          if (!message) return Response.json({ ok: false, error: "Write a message first." }, { status: 400 });
+          state.messages.push({ name: state.members.find(x => x.id === token).name, message, at: now });
+          state.messages = state.messages.slice(-60);
+        } else if (body.action === "party-sync") {
+          if (state.hostToken !== token) return Response.json({ ok: false, error: "Only the host can control playback sync." }, { status: 403 });
+          const position = Number(body.position);
+          if (!Number.isFinite(position) || position < 0 || position > 86400 || typeof body.playing !== "boolean") return Response.json({ ok: false, error: "Invalid playback state." }, { status: 400 });
+          state.playback = { playing: body.playing, position, updatedAt: now };
+        } else if (body.action === "party-vote") {
+          const choice = clean(body.choice, 40);
+          if (!choice) return Response.json({ ok: false, error: "Choose an option." }, { status: 400 });
+          state.votes[token] = choice;
+        } else return Response.json({ ok: false, error: "Unknown party action." }, { status: 400 });
+        this.sql.exec("UPDATE streamx_party_rooms SET state = ?, expires_at = ? WHERE room_id = ?", JSON.stringify(state), now + 6 * 60 * 60 * 1000, roomId);
+        return Response.json({ ok: true, room: { members: state.members, messages: state.messages, playback: state.playback, votes: state.votes } });
+      }
+      if (body.action === "arena-list") {
+        const rows = this.sql.exec("SELECT id, kind, text, created_at, votes FROM streamx_community_posts WHERE hidden = 0 ORDER BY id DESC LIMIT 60").toArray();
+        return Response.json({ ok: true, posts: rows });
+      }
+      if (body.action === "arena-post") {
+        const kind = ["theory", "poll", "rating"].includes(body.kind) ? body.kind : "theory";
+        const value = clean(body.text, 500);
+        if (value.length < 3) return Response.json({ ok: false, error: "Write at least 3 characters." }, { status: 400 });
+        this.sql.exec("INSERT INTO streamx_community_posts (kind, text, created_at) VALUES (?, ?, ?)", kind, value, new Date(now).toISOString());
+        this.sql.exec("DELETE FROM streamx_community_posts WHERE id NOT IN (SELECT id FROM streamx_community_posts ORDER BY id DESC LIMIT 300)");
+        return Response.json({ ok: true });
+      }
+      if (body.action === "arena-vote" || body.action === "arena-report") {
+        const id = Number(body.id);
+        if (!Number.isSafeInteger(id) || id < 1) return Response.json({ ok: false, error: "Invalid post." }, { status: 400 });
+        if (body.action === "arena-vote") this.sql.exec("UPDATE streamx_community_posts SET votes = votes + 1 WHERE id = ? AND hidden = 0", id);
+        else this.sql.exec("UPDATE streamx_community_posts SET reports = reports + 1, hidden = CASE WHEN reports + 1 >= 3 THEN 1 ELSE hidden END WHERE id = ?", id);
+        return Response.json({ ok: true });
+      }
+      return Response.json({ ok: false, error: "Unknown action." }, { status: 400 });
     }
     return new Response("Not found", { status: 404 });
   }
@@ -935,6 +1014,19 @@ export default {
       }
     }
 
+
+    if (requestPath === "/v2-sync") {
+      try {
+        const body = await readBoundedJson(request);
+        const allowed = new Set(["action","roomId","memberToken","name","message","position","playing","choice","kind","text","id"]);
+        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some(k => !allowed.has(k))) return json({ error: "Invalid request." }, 400, cors);
+        const result = await callShowInboxDO(env, "/v2-sync", body);
+        return json(result, 200, cors);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) ? err.status : 500;
+        return json({ error: status === 413 ? "Request too large." : "Could not complete that action." }, status, cors);
+      }
+    }
     if (requestPath === "/admin-login") {
       try {
         const body = await readBoundedJson(request);
