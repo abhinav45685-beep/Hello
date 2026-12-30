@@ -2,7 +2,7 @@
  * STREAMX AI — Hardened Cloudflare Worker (Round 2.3)
  * Required secrets: GEMINI_API_KEY, DISCORD_WEBHOOK_URL (for intentional logging), TURNSTILE_SECRET_KEY.
  * Required binding: RATE_LIMITER (fails closed with 503 if absent or failing).
- * Optional binding: USAGE_KV (for persistent daily budget across isolates; falls back to per-isolate counter).
+ * Required binding: DAILY_BUDGET (SQLite-backed Durable Object for one shared daily counter).
  * Optional vars: ALLOWED_ORIGINS, LOG_CHATS ("true"/"false"), LOG_IP ("true"/"false"),
  *                TURNSTILE_EXPECTED_HOSTNAME, TURNSTILE_EXPECTED_ACTION, DAILY_AI_BUDGET.
  */
@@ -47,7 +47,6 @@ let cachedOriginSet = new Set();
 // Best-effort per-isolate state (bounded in size; ephemeral across restarts/PoPs).
 const seenTurnstileTokens = new Map();
 const badRequestStrikes = new Map();
-let isolateDailyBudget = { day: "", count: 0 };
 
 function getEntryExpiry(val) {
   return typeof val === "number" ? val : (val && typeof val.exp === "number" ? val.exp : 0);
@@ -115,27 +114,27 @@ async function consumeDailyBudget(env) {
   const limit = getDailyLimit(env);
   const day = new Date().toISOString().slice(0, 10);
 
-  // Use KV if configured; otherwise fall back to approximate per-isolate counter.
-  if (env?.USAGE_KV && typeof env.USAGE_KV.get === "function" && typeof env.USAGE_KV.put === "function") {
-    const kvKey = "daily_ai_" + day;
-    try {
-      const current = Number.parseInt((await env.USAGE_KV.get(kvKey)) || "0", 10) || 0;
-      if (current >= limit) return { allowed: false, retryAfter: secondsUntilUtcMidnight() };
-      await env.USAGE_KV.put(kvKey, String(current + 1), { expirationTtl: 172800 });
-      return { allowed: true };
-    } catch {
-      // Fall through to isolate counter if KV has a transient error.
-    }
+  // One named Durable Object owns the shared counter for every Worker isolate and location.
+  if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") {
+    throw new Error("Daily budget binding unavailable");
   }
 
-  if (isolateDailyBudget.day !== day) {
-    isolateDailyBudget = { day, count: 0 };
+  const id = env.DAILY_BUDGET.idFromName("streamx-global-daily-budget");
+  const stub = env.DAILY_BUDGET.get(id);
+  const response = await stub.fetch("https://daily-budget.internal/consume", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ day, limit }),
+  });
+  if (!response.ok) throw new Error("Daily budget service unavailable");
+
+  const result = await response.json();
+  if (!result || typeof result.allowed !== "boolean") {
+    throw new Error("Invalid daily budget response");
   }
-  if (isolateDailyBudget.count >= limit) {
-    return { allowed: false, retryAfter: secondsUntilUtcMidnight() };
-  }
-  isolateDailyBudget.count += 1;
-  return { allowed: true };
+  return result.allowed
+    ? { allowed: true }
+    : { allowed: false, retryAfter: secondsUntilUtcMidnight() };
 }
 
 function normalizeOrigin(entry) {
@@ -488,6 +487,54 @@ async function verifyTurnstileStrict(token, ip, request, env) {
     return { ok: false, status: 502, error: "Verification service unavailable." };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+
+export class DailyBudget {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.sql = ctx.storage.sql;
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS daily_ai_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)"
+    );
+  }
+
+  async fetch(request) {
+    if (request.method !== "POST" || new URL(request.url).pathname !== "/consume") {
+      return new Response("Not found", { status: 404 });
+    }
+
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return new Response("Bad request", { status: 400 });
+    }
+
+    if (
+      !body ||
+      typeof body.day !== "string" ||
+      !/^\\d{4}-\\d{2}-\\d{2}$/.test(body.day) ||
+      !Number.isInteger(body.limit) ||
+      body.limit < 1 ||
+      body.limit > 10000
+    ) {
+      return new Response("Bad request", { status: 400 });
+    }
+
+    // Keep only today's row. The upsert is one atomic SQLite statement, so
+    // concurrent requests cannot all pass the same final slot.
+    this.sql.exec("DELETE FROM daily_ai_usage WHERE day <> ?", body.day);
+    const rows = this.sql.exec(
+      "INSERT INTO daily_ai_usage (day, count) VALUES (?, 1) " +
+      "ON CONFLICT(day) DO UPDATE SET count = count + 1 " +
+      "WHERE count < ? RETURNING count",
+      body.day,
+      body.limit
+    ).toArray();
+
+    return Response.json({ allowed: rows.length === 1 });
   }
 }
 
