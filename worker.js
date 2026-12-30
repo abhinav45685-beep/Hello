@@ -523,9 +523,8 @@ export class DailyBudget {
       return new Response("Bad request", { status: 400 });
     }
 
-    // Keep only today's row. The upsert is one atomic SQLite statement, so
-    // concurrent requests cannot all pass the same final slot.
-    this.sql.exec("DELETE FROM daily_ai_usage WHERE day <> ?", body.day);
+    // Each UTC day has its own row. The upsert is one atomic SQLite statement,
+    // so concurrent requests cannot all pass the same final slot.
     const rows = this.sql.exec(
       "INSERT INTO daily_ai_usage (day, count) VALUES (?, 1) " +
       "ON CONFLICT(day) DO UPDATE SET count = count + 1 " +
