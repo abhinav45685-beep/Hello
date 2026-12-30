@@ -816,7 +816,9 @@ export default {
         ? new Response(null, { status: 204, headers: cors })
         : new Response(null, { status: 403, headers: BASE_HEADERS });
     }
-    if (request.method !== "POST") {
+    const requestPath = new URL(request.url).pathname;
+    const isPublicRead = request.method === "GET" && (requestPath === "/public-inbox" || requestPath === "/site-data");
+    if (request.method !== "POST" && !isPublicRead) {
       return json({ error: "Method not allowed" }, 405, cors || {});
     }
     if (!cors) return json({ error: "Origin not allowed" }, 403);
@@ -847,7 +849,6 @@ export default {
       return json({ error: "Service temporarily unavailable" }, 503, cors);
     }
 
-    const requestPath = new URL(request.url).pathname;
     if (requestPath === "/admin-login") {
       try {
         const body = await readBoundedJson(request);
