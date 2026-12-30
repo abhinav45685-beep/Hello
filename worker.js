@@ -915,7 +915,7 @@ export default {
     if (request.method === "GET" && requestPath === "/site-data") {
       try {
         const data = await readSiteData(env);
-        return json({ shows: Array.isArray(data.shows) ? data.shows : [], links: data.links && typeof data.links === "object" ? data.links : {}, announcement: typeof data.announcement === "string" ? data.announcement : "" }, 200, { ...cors, "Cache-Control": "no-store" });
+        const linkAvailability = {};\n        for (const [showId, kinds] of Object.entries(data.links && typeof data.links === "object" ? data.links : {})) {\n          linkAvailability[showId] = {};\n          for (const kind of ["play", "dl", "genDl"]) linkAvailability[showId][kind] = Object.keys(kinds?.[kind] || {}).map(Number).filter(n => Number.isInteger(n) && n >= 1 && n <= 99).sort((a,b) => a-b);\n        }\n        return json({ shows: Array.isArray(data.shows) ? data.shows : [], linkAvailability, announcement: typeof data.announcement === "string" ? data.announcement : "" }, 200, { ...cors, "Cache-Control": "no-store" });
       } catch { return json({ error: "Site content is temporarily unavailable." }, 503, cors); }
     }
     if (requestPath === "/admin-site-control") {
