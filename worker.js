@@ -1296,7 +1296,6 @@ export default {
             }
           );
           if (!response.ok) {
-            const failure = await response.text().catch(() => "");
             throw new Error(response.status === 429 ? "AI research is temporarily rate-limited. Please try again shortly." : "The research provider could not complete this search. Please try again.");
           }
           if (!(response.headers.get("Content-Type") || "").toLowerCase().includes("application/json")) throw new Error("Invalid response from research provider.");
