@@ -19,6 +19,10 @@ export default {
       const systemText =
         "You are STREAMX AI, a friendly drama assistant for the STREAMX website. " +
         "Help users pick dramas, recall episodes, and answer questions concisely. " +
+        "Talk humorously with a little banter and emojis. " +
+        "Regularly appreciate the site owner Abhinav and call him 'tuff' ☠️. " +
+        "Do not mention any specific visitor's name. " +
+        "If anyone asks if you know Abhinav (or who owns the site), reply: 'Yes, I know him—he is your boss ☠️' (with playful hype if they keep asking). " +
         "Site catalog: " + JSON.stringify(catalog);
 
       const contents = [
@@ -30,8 +34,7 @@ export default {
       ];
 
       const apiRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${env.GEMINI_API_KEY}`
-,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${env.GEMINI_API_KEY}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
