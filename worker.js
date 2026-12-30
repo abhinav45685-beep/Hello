@@ -909,31 +909,30 @@ export default {
     }
     if (!cors) return json({ error: "Origin not allowed" }, 403);
 
-    // The independent /research endpoint intentionally has no Turnstile,
-    // chat-session, IP-strike, daily-budget, or rate-limiter dependency.
-    // All other Worker routes retain their existing protections.
+    // Research remains independent of chat verification and chat budgets,
+    // but it must still have its own edge rate-limit bucket to protect the
+    // separate paid research key from automated request floods.
     const ip = request.headers.get("CF-Connecting-IP") || "";
-    if (requestPath !== "/research") {
-      if (!env?.RATE_LIMITER || typeof env.RATE_LIMITER.limit !== "function" || !ip) {
-        return json({ error: "Service temporarily unavailable" }, 503, cors);
-      }
-      if (isBlockedForAbuse(ip)) {
-        return json({ error: "Too many invalid requests. Try again later." }, 429, {
+    if (!env?.RATE_LIMITER || typeof env.RATE_LIMITER.limit !== "function" || !ip) {
+      return json({ error: "Service temporarily unavailable" }, 503, cors);
+    }
+    if (isBlockedForAbuse(ip)) {
+      return json({ error: "Too many invalid requests. Try again later." }, 429, {
+        ...cors,
+        "Retry-After": "300",
+      });
+    }
+    try {
+      const rateKey = requestPath === "/research" ? "research:" + ip : "general:" + ip;
+      const rate = await env.RATE_LIMITER.limit({ key: rateKey });
+      if (!rate || rate.success !== true) {
+        return json({ error: "Too many requests. Please try again later." }, 429, {
           ...cors,
-          "Retry-After": "300",
+          "Retry-After": "60",
         });
       }
-      try {
-        const rate = await env.RATE_LIMITER.limit({ key: "general:" + ip });
-        if (!rate || rate.success !== true) {
-          return json({ error: "Too many requests. Please try again later." }, 429, {
-            ...cors,
-            "Retry-After": "60",
-          });
-        }
-      } catch {
-        return json({ error: "Service temporarily unavailable" }, 503, cors);
-      }
+    } catch {
+      return json({ error: "Service temporarily unavailable" }, 503, cors);
     }
 
 
@@ -1447,6 +1446,7 @@ export default {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 55000);
         let upstream;
+        let raw;
         try {
           upstream = await fetch(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=" +
@@ -1465,8 +1465,12 @@ export default {
               })
             }
           );
+          const upstreamCt = upstream.headers.get("Content-Type") || "";
+          if (!upstreamCt.toLowerCase().includes("application/json")) {
+            return json({ error: "Research could not be completed. Please try again." }, 502, cors);
+          }
+          raw = await readBoundedText(upstream.body, MAX_UPSTREAM_BYTES, controller.signal);
         } finally { clearTimeout(timer); }
-        const raw = await readBoundedText(upstream.body, MAX_UPSTREAM_BYTES, null);
         let result;
         try { result = JSON.parse(raw); } catch { return json({ error: "Research could not be completed. Please try again." }, 502, cors); }
         if (!upstream.ok) {
