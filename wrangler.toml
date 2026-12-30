@@ -18,6 +18,15 @@ LOG_CHATS = "true"
 LOG_IP = "true"
 TURNSTILE_EXPECTED_ACTION = "streamx_chat"
 DAILY_AI_BUDGET = "250"
+
+# Shared, atomic daily AI counter across all Worker isolates and locations.
+[[durable_objects.bindings]]
+name = "DAILY_BUDGET"
+class_name = "DailyBudget"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = [ "DailyBudget" ]
 # Optional: set TURNSTILE_EXPECTED_HOSTNAME to pin a single hostname (otherwise matched against ALLOWED_ORIGINS + Origin).
 
 # Optional cross-PoP daily budget persistence (create a KV namespace if you want global-ish daily counting):
