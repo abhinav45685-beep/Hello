@@ -673,49 +673,74 @@ export class DailyBudget {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.sql = ctx.storage.sql;
-    this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS daily_ai_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)"
-    );
+    this.sql.exec("CREATE TABLE IF NOT EXISTS daily_ai_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL)");
   }
 
   async fetch(request) {
-    if (request.method !== "POST" || new URL(request.url).pathname !== "/consume") {
-      return new Response("Not found", { status: 404 });
-    }
-
+    if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+    const path = new URL(request.url).pathname;
     let body;
-    try {
-      body = await request.json();
-    } catch {
-      return new Response("Bad request", { status: 400 });
+    try { body = await request.json(); } catch { return new Response("Bad request", { status: 400 }); }
+
+    if (path === "/consume") {
+      if (!body || typeof body.day !== "string" || !/^\\d{4}-\\d{2}-\\d{2}$/.test(body.day) ||
+          !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 10000) {
+        return new Response("Bad request", { status: 400 });
+      }
+      const rows = this.sql.exec(
+        "INSERT INTO daily_ai_usage (day, count) VALUES (?, 1) " +
+        "ON CONFLICT(day) DO UPDATE SET count = count + 1 WHERE count < ? RETURNING count",
+        body.day, body.limit
+      ).toArray();
+      return Response.json({ allowed: rows.length === 1 });
     }
 
-    if (
-      !body ||
-      typeof body.day !== "string" ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(body.day) ||
-      !Number.isInteger(body.limit) ||
-      body.limit < 1 ||
-      body.limit > 10000
-    ) {
-      return new Response("Bad request", { status: 400 });
+    if (path === "/append") {
+      if (!body || !["chat", "show"].includes(body.kind) || typeof body.payload !== "object" ||
+          body.payload === null || Array.isArray(body.payload) || typeof body.createdAt !== "string" ||
+          body.createdAt.length > 40) return new Response("Bad request", { status: 400 });
+      const payload = JSON.stringify(body.payload);
+      if (payload.length > 8000) return new Response("Record too large", { status: 413 });
+      this.sql.exec(
+        "INSERT INTO streamx_inbox (kind, created_at, payload) VALUES (?, ?, ?)",
+        body.kind, body.createdAt, payload
+      );
+      this.sql.exec("DELETE FROM streamx_inbox WHERE id NOT IN (SELECT id FROM streamx_inbox ORDER BY id DESC LIMIT 500)");
+      return Response.json({ ok: true });
     }
 
-    // Each UTC day has its own row. The upsert is one atomic SQLite statement,
-    // so concurrent requests cannot all pass the same final slot.
-    const rows = this.sql.exec(
-      "INSERT INTO daily_ai_usage (day, count) VALUES (?, 1) " +
-      "ON CONFLICT(day) DO UPDATE SET count = count + 1 " +
-      "WHERE count < ? RETURNING count",
-      body.day,
-      body.limit
-    ).toArray();
-
-    return Response.json({ allowed: rows.length === 1 });
+    if (path === "/list") {
+      if (!body || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 100 ||
+          (body.kind !== "all" && body.kind !== "chat" && body.kind !== "show")) {
+        return new Response("Bad request", { status: 400 });
+      }
+      const rows = body.kind === "all"
+        ? this.sql.exec("SELECT id, kind, created_at, payload FROM streamx_inbox ORDER BY id DESC LIMIT ?", body.limit).toArray()
+        : this.sql.exec("SELECT id, kind, created_at, payload FROM streamx_inbox WHERE kind = ? ORDER BY id DESC LIMIT ?", body.kind, body.limit).toArray();
+      return Response.json({ records: rows.map((row) => ({
+        id: row.id, kind: row.kind, createdAt: row.created_at, payload: JSON.parse(row.payload)
+      })) });
+    }
+    return new Response("Not found", { status: 404 });
   }
 }
 
-const ADMIN_DASHBOARD_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"robots\" content=\"noindex,nofollow\"><meta name=\"referrer\" content=\"no-referrer\">\n<title>STREAMX • Command Center</title>\n<style>\n:root{color-scheme:dark;--bg:#080b14;--panel:#111827;--line:#273449;--muted:#94a3b8;--txt:#f8fafc;--a:#a78bfa;--good:#34d399;--warn:#fbbf24}\n*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 15% 0%,#24204a 0,transparent 42%),var(--bg);color:var(--txt);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh}\n.wrap{max-width:1100px;margin:auto;padding:28px 18px 60px}.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:34px}.brand{font-weight:900;letter-spacing:.16em}.brand span{color:var(--a)}.tag{color:var(--muted);font-size:12px;letter-spacing:.14em}\nh1{font-size:clamp(28px,6vw,44px);line-height:1.08;margin:8px 0}p{color:var(--muted)}.panel{background:linear-gradient(145deg,#151d2d,#0e1421);border:1px solid var(--line);border-radius:20px;padding:24px;box-shadow:0 20px 60px #0005}\n.login{max-width:440px;margin:8vh auto}.field{display:block;width:100%;padding:14px 15px;border-radius:12px;border:1px solid var(--line);background:#080e19;color:var(--txt);font:inherit;margin:18px 0}\nbutton{border:0;border-radius:12px;padding:12px 18px;background:linear-gradient(100deg,#8b5cf6,#6366f1);color:white;font-weight:750;font-size:14px;cursor:pointer}button:disabled{opacity:.55;cursor:wait}.secondary{background:#202b3e;border:1px solid var(--line)}.actions{display:flex;gap:10px;flex-wrap:wrap}\n#error{color:#fca5a5;min-height:24px;font-size:13px}.hidden{display:none!important}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin:24px 0}.metric{padding:19px;border-radius:16px;background:#0b1220;border:1px solid var(--line)}.metric small{display:block;color:var(--muted);margin-bottom:8px}.metric strong{font-size:18px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--good);margin-right:8px}.dot.warn{background:var(--warn)}.section{margin:26px 0 12px;font-size:13px;letter-spacing:.13em;color:var(--a)}.note{border:1px solid #57452a;background:#211b12;color:#e7d7b2;padding:14px;border-radius:12px;margin-top:10px;font-size:13px}.foot{margin-top:28px;color:var(--muted);font-size:12px}\n@media(max-width:520px){.wrap{padding:20px 13px}.panel{padding:19px}.top{align-items:flex-start}.top .actions{justify-content:flex-end}}\n</style>\n</head>\n<body><div class=\"wrap\">\n<header class=\"top\"><div><div class=\"brand\">STREAM<span>X</span> <span style=\"color:#64748b\">/ COMMAND CENTER</span></div><div class=\"tag\">PRIVATE ADMIN AREA</div></div><a href=\"/\" style=\"color:#c4b5fd;text-decoration:none;font-size:13px\">← Back to site</a></header>\n<section id=\"loginPanel\" class=\"panel login\"><div class=\"tag\">SECURE ACCESS</div><h1>Welcome back.</h1><p>Sign in to view STREAMX service status.</p><form id=\"loginForm\"><input class=\"field\" id=\"password\" type=\"password\" autocomplete=\"current-password\" maxlength=\"256\" placeholder=\"Admin password\" required><button id=\"loginBtn\" type=\"submit\" style=\"width:100%\">Unlock Command Center</button></form><div id=\"error\" role=\"status\"></div></section>\n<section id=\"dashboard\" class=\"hidden\">\n<div class=\"tag\">SYSTEM OVERVIEW</div><h1>Command Center</h1><p id=\"updated\">Connecting to your Worker...</p>\n<div class=\"actions\"><button id=\"refreshBtn\">↻ Refresh status</button><button id=\"logoutBtn\" class=\"secondary\">Sign out</button></div>\n<div class=\"section\">LIVE SERVICE STATUS</div><div class=\"grid\" id=\"services\"></div>\n<div class=\"section\">SECURITY</div><div class=\"panel\" id=\"security\"></div>\n<div class=\"section\">DATA & MONITORING</div><div class=\"panel\" id=\"notes\"></div>\n</section>\n<div class=\"foot\">STREAMX ADMIN • Keep this page private. Never share your admin password or session.</div>\n</div>\n<script>\n(() => {\n\"use strict\";\nconst API=location.origin;\nconst $=id=>document.getElementById(id);\nlet token=\"\";\nconst show=(id,on)=>$(id).classList.toggle(\"hidden\",!on);\nfunction fail(message){$(\"error\").textContent=message||\"Something went wrong.\"}\nasync function post(path,data){\n const r=await fetch(API+path,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify(data),cache:\"no-store\"});\n const j=await r.json().catch(()=>({}));\n if(!r.ok)throw new Error(j.error||\"Request failed (\"+r.status+\")\");\n return j;\n}\nfunction logout(){token=\"\";try{sessionStorage.removeItem(\"streamx_admin_token\")}catch{}show(\"dashboard\",false);show(\"loginPanel\",true);$(\"password\").value=\"\"}\nasync function load(){\n const data=await post(\"/admin-overview\",{token});\n $(\"updated\").textContent=\"Worker checked • \"+new Date(data.serverTime).toLocaleString();\n $(\"services\").innerHTML=Object.entries(data.services).map(([name,status])=>{\n  const good=status===\"online\"||status===\"configured\";\n  return '<div class=\"metric\"><small>'+name.replace(/[A-Z]/g,m=>\" \"+m).toUpperCase()+'</small><strong><i class=\"dot '+(good?\"\":\"warn\")+'\"></i>'+status.toUpperCase()+'</strong></div>';\n }).join(\"\");\n $(\"security\").textContent=\"Admin session: \"+data.security.adminSession+\". Password configured: \"+(data.security.adminPasswordConfigured?\"Yes\":\"No\")+\".\";\n $(\"notes\").innerHTML=data.notes.map(n=>'<div class=\"note\">'+n.replace(/[&<>\"]/g,c=>({\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\"}[c]))+'</div>').join(\"\");\n}\n$(\"loginForm\").addEventListener(\"submit\",async e=>{\n e.preventDefault();$(\"loginBtn\").disabled=true;fail(\"\");\n try{const data=await post(\"/admin-login\",{password:$(\"password\").value});token=data.token;try{sessionStorage.setItem(\"streamx_admin_token\",token)}catch{}show(\"loginPanel\",false);show(\"dashboard\",true);await load();}\n catch(err){fail(err.message)}finally{$(\"loginBtn\").disabled=false;$(\"password\").value=\"\"}\n});\n$(\"refreshBtn\").addEventListener(\"click\",async()=>{ $(\"refreshBtn\").disabled=true;try{await load()}catch(e){if(e.message.includes(\"expired\"))logout();else alert(e.message)}finally{$(\"refreshBtn\").disabled=false}});\n$(\"logoutBtn\").addEventListener(\"click\",logout);\ntry{token=sessionStorage.getItem(\"streamx_admin_token\")||\"\"}catch{}\nif(token){show(\"loginPanel\",false);show(\"dashboard\",true);load().catch(()=>logout())}\n})();\n</script></body></html>";
+async function storeAdminInboxRecord(env, kind, payload) {
+  if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") {
+    throw new Error("Inbox storage unavailable");
+  }
+  const id = env.DAILY_BUDGET.idFromName("streamx-global-daily-budget");
+  const stub = env.DAILY_BUDGET.get(id);
+  const response = await stub.fetch("https://daily-budget.internal/append", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind, createdAt: new Date().toISOString(), payload })
+  });
+  if (!response.ok) throw new Error("Inbox write failed");
+}
+
+const ADMIN_DASHBOARD_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"robots\" content=\"noindex,nofollow\"><meta name=\"referrer\" content=\"no-referrer\">\n<title>STREAMX • Command Center</title>\n<style>\n:root{color-scheme:dark;--bg:#080b14;--panel:#111827;--line:#273449;--muted:#94a3b8;--txt:#f8fafc;--a:#a78bfa;--good:#34d399;--warn:#fbbf24}\n*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 15% 0%,#24204a 0,transparent 42%),var(--bg);color:var(--txt);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh}\n.wrap{max-width:1100px;margin:auto;padding:28px 18px 60px}.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:34px}.brand{font-weight:900;letter-spacing:.16em}.brand span{color:var(--a)}.tag{color:var(--muted);font-size:12px;letter-spacing:.14em}\nh1{font-size:clamp(28px,6vw,44px);line-height:1.08;margin:8px 0}p{color:var(--muted)}.panel{background:linear-gradient(145deg,#151d2d,#0e1421);border:1px solid var(--line);border-radius:20px;padding:24px;box-shadow:0 20px 60px #0005}\n.login{max-width:440px;margin:8vh auto}.field{display:block;width:100%;padding:14px 15px;border-radius:12px;border:1px solid var(--line);background:#080e19;color:var(--txt);font:inherit;margin:18px 0}\nbutton{border:0;border-radius:12px;padding:12px 18px;background:linear-gradient(100deg,#8b5cf6,#6366f1);color:white;font-weight:750;font-size:14px;cursor:pointer}button:disabled{opacity:.55;cursor:wait}.secondary{background:#202b3e;border:1px solid var(--line)}.actions{display:flex;gap:10px;flex-wrap:wrap}\n#error{color:#fca5a5;min-height:24px;font-size:13px}.hidden{display:none!important}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin:24px 0}.metric{padding:19px;border-radius:16px;background:#0b1220;border:1px solid var(--line)}.metric small{display:block;color:var(--muted);margin-bottom:8px}.metric strong{font-size:18px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--good);margin-right:8px}.dot.warn{background:var(--warn)}.section{margin:26px 0 12px;font-size:13px;letter-spacing:.13em;color:var(--a)}.note{border:1px solid #57452a;background:#211b12;color:#e7d7b2;padding:14px;border-radius:12px;margin-top:10px;font-size:13px}.inbox-tools{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}.filter{background:#202b3e;border:1px solid var(--line)}.filter.active{background:linear-gradient(100deg,#8b5cf6,#6366f1)}.record{padding:16px;border:1px solid var(--line);border-radius:14px;background:#0b1220;margin:10px 0;overflow-wrap:anywhere}.record-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:9px}.record-kind{font-size:11px;letter-spacing:.1em;color:var(--a);font-weight:800}.record-time{font-size:12px;color:var(--muted)}.record-label{font-size:11px;color:var(--muted);margin-top:10px;text-transform:uppercase;letter-spacing:.08em}.record-body{white-space:pre-wrap;overflow-wrap:anywhere}.empty{padding:22px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:14px}.foot{margin-top:28px;color:var(--muted);font-size:12px}\n@media(max-width:520px){.wrap{padding:20px 13px}.panel{padding:19px}.top{align-items:flex-start}.top .actions{justify-content:flex-end}}\n</style>\n</head>\n<body><div class=\"wrap\">\n<header class=\"top\"><div><div class=\"brand\">STREAM<span>X</span> <span style=\"color:#64748b\">/ COMMAND CENTER</span></div><div class=\"tag\">PRIVATE ADMIN AREA</div></div><a href=\"/\" style=\"color:#c4b5fd;text-decoration:none;font-size:13px\">← Back to site</a></header>\n<section id=\"loginPanel\" class=\"panel login\"><div class=\"tag\">SECURE ACCESS</div><h1>Welcome back.</h1><p>Sign in to view STREAMX service status.</p><form id=\"loginForm\"><input class=\"field\" id=\"password\" type=\"password\" autocomplete=\"current-password\" maxlength=\"256\" placeholder=\"Admin password\" required><button id=\"loginBtn\" type=\"submit\" style=\"width:100%\">Unlock Command Center</button></form><div id=\"error\" role=\"status\"></div></section>\n<section id=\"dashboard\" class=\"hidden\">\n<div class=\"tag\">SYSTEM OVERVIEW</div><h1>Command Center</h1><p id=\"updated\">Connecting to your Worker...</p>\n<div class=\"actions\"><button id=\"refreshBtn\">↻ Refresh status</button><button id=\"logoutBtn\" class=\"secondary\">Sign out</button></div>\n<div class=\"section\">LIVE SERVICE STATUS</div><div class=\"grid\" id=\"services\"></div>\n<div class=\"section\">SECURITY</div><div class=\"panel\" id=\"security\"></div>\n<div class=\"section\">DATA & MONITORING</div><div class=\"panel\" id=\"notes\"></div><div class=\"section\">INBOX • AI CHATS & SHOW REQUESTS</div><div class=\"panel\"><div class=\"inbox-tools\"><button class=\"filter active\" data-filter=\"all\">All activity</button><button class=\"filter\" data-filter=\"chat\">AI chats</button><button class=\"filter\" data-filter=\"show\">Show requests</button><button id=\"inboxRefresh\" class=\"secondary\">↻ Refresh inbox</button></div><div id=\"inboxCount\" class=\"tag\">Loading records...</div><div id=\"inboxList\" aria-live=\"polite\"></div></div>\n</section>\n<div class=\"foot\">STREAMX ADMIN • Keep this page private. Never share your admin password or session.</div>\n</div>\n<script>\n(() => {\n\"use strict\";\nconst API=location.origin;\nconst $=id=>document.getElementById(id);\nlet token=\"\";\nconst show=(id,on)=>$(id).classList.toggle(\"hidden\",!on);\nfunction fail(message){$(\"error\").textContent=message||\"Something went wrong.\"}\nasync function post(path,data){\n const r=await fetch(API+path,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify(data),cache:\"no-store\"});\n const j=await r.json().catch(()=>({}));\n if(!r.ok)throw new Error(j.error||\"Request failed (\"+r.status+\")\");\n return j;\n}\nfunction logout(){token=\"\";try{sessionStorage.removeItem(\"streamx_admin_token\")}catch{}show(\"dashboard\",false);show(\"loginPanel\",true);$(\"password\").value=\"\"}\nasync function load(){\n const data=await post(\"/admin-overview\",{token});\n $(\"updated\").textContent=\"Worker checked • \"+new Date(data.serverTime).toLocaleString();\n $(\"services\").innerHTML=Object.entries(data.services).map(([name,status])=>{\n  const good=status===\"online\"||status===\"configured\";\n  return '<div class=\"metric\"><small>'+name.replace(/[A-Z]/g,m=>\" \"+m).toUpperCase()+'</small><strong><i class=\"dot '+(good?\"\":\"warn\")+'\"></i>'+status.toUpperCase()+'</strong></div>';\n }).join(\"\");\n $(\"security\").textContent=\"Admin session: \"+data.security.adminSession+\". Password configured: \"+(data.security.adminPasswordConfigured?\"Yes\":\"No\")+\".\";\n $(\"notes\").innerHTML=data.notes.map(n=>'<div class=\"note\">'+n.replace(/[&<>\"]/g,c=>({\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\"}[c]))+'</div>').join(\"\");\n}\nlet inboxFilter=\"all\";\nfunction makeRecord(label,value,parent){\n const wrap=document.createElement(\"div\");\n const title=document.createElement(\"div\");title.className=\"record-label\";title.textContent=label;wrap.appendChild(title);\n const content=document.createElement(\"div\");content.className=\"record-body\";content.textContent=value||\"(not provided)\";wrap.appendChild(content);parent.appendChild(wrap);\n}\nasync function loadInbox(){\n const data=await post(\"/admin-inbox\",{token,kind:inboxFilter,limit:100});\n const list=$(\"inboxList\");list.replaceChildren();\n const records=Array.isArray(data.records)?data.records:[];\n $(\"inboxCount\").textContent=records.length+\" record(s) • newest first • up to 100 shown\";\n if(!records.length){const empty=document.createElement(\"div\");empty.className=\"empty\";empty.textContent=\"No records yet. New AI chats and show requests will appear here.\";list.appendChild(empty);return}\n for(const record of records){\n  const card=document.createElement(\"article\");card.className=\"record\";\n  const head=document.createElement(\"div\");head.className=\"record-head\";\n  const kind=document.createElement(\"span\");kind.className=\"record-kind\";kind.textContent=record.kind===\"chat\"?\"AI CHAT\":\"SHOW REQUEST\";\n  const time=document.createElement(\"span\");time.className=\"record-time\";time.textContent=new Date(record.createdAt).toLocaleString();\n  head.append(kind,time);card.appendChild(head);\n  const p=record.payload||{};\n  if(record.kind===\"chat\"){makeRecord(\"Visitor message\",p.user,card);makeRecord(\"AI reply\",p.assistant,card);}\n  else{makeRecord(\"Show\",p.showName,card);makeRecord(\"Visitor details\",p.details,card);makeRecord(\"AI show information\",p.aiInfo,card);}\n  list.appendChild(card);\n }\n}\ndocument.querySelectorAll(\"[data-filter]\").forEach(button=>button.addEventListener(\"click\",async()=>{\n inboxFilter=button.dataset.filter;document.querySelectorAll(\"[data-filter]\").forEach(b=>b.classList.toggle(\"active\",b===button));\n try{await loadInbox()}catch(e){$(\"inboxCount\").textContent=e.message}\n}));\n$(\"inboxRefresh\").addEventListener(\"click\",async()=>{ $(\"inboxRefresh\").disabled=true;try{await loadInbox()}catch(e){$(\"inboxCount\").textContent=e.message}finally{$(\"inboxRefresh\").disabled=false}});\n$(\"loginForm\").addEventListener(\"submit\",async e=>{\n e.preventDefault();$(\"loginBtn\").disabled=true;fail(\"\");\n try{const data=await post(\"/admin-login\",{password:$(\"password\").value});token=data.token;try{sessionStorage.setItem(\"streamx_admin_token\",token)}catch{}show(\"loginPanel\",false);show(\"dashboard\",true);await load();await loadInbox();}\n catch(err){fail(err.message)}finally{$(\"loginBtn\").disabled=false;$(\"password\").value=\"\"}\n});\n$(\"refreshBtn\").addEventListener(\"click\",async()=>{ $(\"refreshBtn\").disabled=true;try{await load();await loadInbox()}catch(e){if(e.message.includes(\"expired\"))logout();else alert(e.message)}finally{$(\"refreshBtn\").disabled=false}});\n$(\"logoutBtn\").addEventListener(\"click\",logout);\ntry{token=sessionStorage.getItem(\"streamx_admin_token\")||\"\"}catch{}\nif(token){show(\"loginPanel\",false);show(\"dashboard\",true);Promise.all([load(),loadInbox()]).catch(()=>logout())}\n})();\n</script></body></html>";
 
 export default {
   async fetch(request, env, ctx) {
@@ -850,6 +875,36 @@ export default {
         return json({ error: status === 413 ? "Request too large." : "Could not load admin overview." }, status, cors);
       }
     }
+    if (requestPath === "/admin-inbox") {
+      try {
+        const body = await readBoundedJson(request);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).some((key) => !["token", "kind", "limit"].includes(key)) ||
+            typeof body.token !== "string" || body.token.length > 2048 ||
+            !["all", "chat", "show"].includes(body.kind) ||
+            !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 100) {
+          return json({ error: "Invalid inbox request." }, 400, cors);
+        }
+        if (!await verifyAdminSessionToken(body.token, ip, env)) {
+          return json({ error: "Admin session expired. Sign in again." }, 401, cors);
+        }
+        if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") {
+          return json({ error: "Inbox storage is unavailable." }, 503, cors);
+        }
+        const id = env.DAILY_BUDGET.idFromName("streamx-global-daily-budget");
+        const stub = env.DAILY_BUDGET.get(id);
+        const response = await stub.fetch("https://daily-budget.internal/list", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: body.kind, limit: body.limit })
+        });
+        if (!response.ok) return json({ error: "Could not load inbox records." }, 503, cors);
+        const result = await response.json();
+        return json({ records: Array.isArray(result.records) ? result.records : [] }, 200, { ...cors, "Cache-Control": "no-store" });
+      } catch (err) {
+        const status = Number.isInteger(err?.status) ? err.status : 500;
+        return json({ error: status === 413 ? "Inbox request too large." : "Could not load inbox." }, status, cors);
+      }
+    }
     if (requestPath === "/report") {
       try {
         const body = await readBoundedJson(request);
@@ -958,6 +1013,12 @@ export default {
           if (aiTimer) clearTimeout(aiTimer);
         }
 
+        if (ctx?.waitUntil) {
+          ctx.waitUntil(storeAdminInboxRecord(env, "show", {
+            showName, details, aiInfo,
+            page: sanitizeLogText(body.page, 80)
+          }).catch(() => {}));
+        }
         const lines = [
           "🎬 STREAMX — NEW SHOW REQUEST",
           "Show: " + showName,
@@ -1141,6 +1202,15 @@ export default {
         ? parts.map((p) => (typeof p?.text === "string" ? p.text : "")).join("").slice(0, MAX_REPLY_CHARS)
         : "";
       if (!reply) return json({ error: "No response from AI service." }, 502, cors);
+
+      // Persist successful AI chat pairs for the authenticated admin inbox.
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(storeAdminInboxRecord(env, "chat", {
+          user: sanitizeLogText(message, 1600),
+          assistant: sanitizeLogText(reply, 6000),
+          country: sanitizeLogText(request.cf?.country || "??", 8)
+        }).catch(() => {}));
+      }
 
       // Intentional Discord logging (enabled unless LOG_CHATS === "false").
       const logChats = env.LOG_CHATS !== "false";
