@@ -29,11 +29,6 @@ tag = "v1"
 new_sqlite_classes = [ "DailyBudget" ]
 # Optional: set TURNSTILE_EXPECTED_HOSTNAME to pin a single hostname (otherwise matched against ALLOWED_ORIGINS + Origin).
 
-# Optional cross-PoP daily budget persistence (create a KV namespace if you want global-ish daily counting):
-# [[kv_namespaces]]
-# binding = "USAGE_KV"
-# id = "REPLACE_WITH_KV_NAMESPACE_ID"
-
 # Encrypted Worker secrets (NEVER put in [vars] or Git):
 # npx wrangler secret put GEMINI_API_KEY
 # npx wrangler secret put DISCORD_WEBHOOK_URL
