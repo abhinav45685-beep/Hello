@@ -736,6 +736,63 @@ export default {
     }
 
     const requestPath = new URL(request.url).pathname;
+    if (requestPath === "/report") {
+      try {
+        const body = await readBoundedJson(request);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).some((key) => !["description", "page", "userAgent", "timestamp", "errors"].includes(key)) ||
+            typeof body.description !== "string" || body.description.length > 700 ||
+            typeof body.page !== "string" || body.page.length > 80 ||
+            typeof body.userAgent !== "string" || body.userAgent.length > 220 ||
+            typeof body.timestamp !== "string" || body.timestamp.length > 40 ||
+            !Array.isArray(body.errors) || body.errors.length > 12) {
+          return json({ error: "Invalid report." }, 400, cors);
+        }
+        const errors = [];
+        for (const item of body.errors) {
+          if (!item || typeof item !== "object" || Array.isArray(item) ||
+              typeof item.type !== "string" || item.type.length > 24 ||
+              typeof item.message !== "string" || item.message.length > 240 ||
+              typeof item.time !== "string" || item.time.length > 32) {
+            return json({ error: "Invalid diagnostic data." }, 400, cors);
+          }
+          errors.push({
+            type: sanitizeLogText(item.type, 24),
+            message: sanitizeLogText(item.message, 240),
+            time: sanitizeLogText(item.time, 32)
+          });
+        }
+        const webhookUrl = validateDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL);
+        if (!webhookUrl || !ctx?.waitUntil) {
+          return json({ error: "Report service is unavailable." }, 503, cors);
+        }
+        const lines = [
+          "🛠️ STREAMX PROBLEM REPORT",
+          "Page: " + sanitizeLogText(body.page, 80),
+          "Time: " + sanitizeLogText(body.timestamp, 40),
+          "Browser: " + sanitizeLogText(body.userAgent, 220),
+          "Visitor description: " + (sanitizeLogText(body.description, 700) || "(not provided)"),
+          "Recent browser errors:",
+          ...(errors.length ? errors.map((e, i) => (i + 1) + ". [" + e.type + "] " + e.message + " (" + e.time + ")") : ["No browser errors captured."])
+        ];
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), DISCORD_TIMEOUT_MS);
+        ctx.waitUntil(fetch(webhookUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            username: "STREAMX Diagnostics",
+            allowed_mentions: { parse: [] },
+            content: lines.join("\n").slice(0, 1900)
+          })
+        }).catch(() => {}).finally(() => clearTimeout(timer)));
+        return json({ ok: true }, 200, cors);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) ? err.status : 500;
+        return json({ error: status === 413 ? "Report too large." : "Could not submit report." }, status, cors);
+      }
+    }
     if (requestPath === "/site-session") {
       try {
         const body = await readBoundedJson(request);
