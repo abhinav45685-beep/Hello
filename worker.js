@@ -559,7 +559,7 @@ async function verifyPlaybackRedirectToken(token, ip, env) {
     const destination = await resolvePlaybackLink(env, payload.showId, payload.kind, payload.episode);
     if (!destination) return null;
     const parsed = new URL(destination);
-    if (parsed.protocol !== "https:" || !["xcloud1.space", "xcloud1.sbs", "new13.xcloud.asia"].includes(parsed.hostname)) return null;
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
     return destination;
   } catch {
     return null;
@@ -1086,7 +1086,7 @@ export default {
           if (episode > maxEpisode) return json({ error: "Increase the show episode count before adding this episode." }, 400, cors);
           let parsed;
           try { parsed = new URL(url.trim()); } catch { return json({ error: "Enter a valid HTTPS link." }, 400, cors); }
-          if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || !STREAMX_MEDIA_HOSTS.has(parsed.hostname.toLowerCase())) return json({ error: "This host isn't on STREAMX's approved media-host list." }, 400, cors);
+          if (parsed.protocol !== "https:" || parsed.username || parsed.password) return json({ error: "Enter a valid HTTPS URL." }, 400, cors);
           data.links[showId] = data.links[showId] || { play:{}, dl:{}, genDl:{} };
           data.links[showId][kind] = data.links[showId][kind] || {};
           data.links[showId][kind][String(episode)] = parsed.href;
