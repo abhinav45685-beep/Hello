@@ -556,7 +556,7 @@ async function verifyPlaybackRedirectToken(token, ip, env) {
         !/^[a-z0-9-]{2,48}$/.test(payload.showId || "") || !["play", "dl", "genDl"].includes(payload.kind) ||
         !Number.isInteger(payload.episode) || payload.episode < 1 || payload.episode > 99 ||
         typeof payload.nonce !== "string" || payload.nonce.length < 20) return null;
-    const destination = await getDynamicPlaybackLink(env, payload.showId, payload.kind, payload.episode) || PLAYBACK_LINKS[payload.showId]?.[payload.kind]?.[String(payload.episode)];
+    const destination = await resolvePlaybackLink(env, payload.showId, payload.kind, payload.episode);
     if (!destination) return null;
     const parsed = new URL(destination);
     if (parsed.protocol !== "https:" || !["xcloud1.space", "xcloud1.sbs", "new13.xcloud.asia"].includes(parsed.hostname)) return null;
@@ -763,6 +763,18 @@ async function getDynamicPlaybackLink(env, showId, kind, episode) {
     if (data.disabledLinks?.[showId]?.[String(episode)]) return null;
     return data?.links?.[showId]?.[kind]?.[String(episode)] || null;
   } catch { return null; }
+}
+async function resolvePlaybackLink(env, showId, kind, episode) {
+  try {
+    const data = await readSiteData(env);
+    if (Array.isArray(data.hiddenShows) && data.hiddenShows.includes(showId)) return null;
+    if (data.disabledLinks?.[showId]?.[String(episode)]) return null;
+    const managed = Array.isArray(data.shows) ? data.shows.find(x => x.id === showId) : null;
+    const snapshot = Array.isArray(data.catalogueSnapshot) ? data.catalogueSnapshot.find(x => x.id === showId) : null;
+    const count = Number.isInteger(data.episodeCounts?.[showId]) ? data.episodeCounts[showId] : (managed?.total || snapshot?.total || 99);
+    if (episode > count) return null;
+    return data?.links?.[showId]?.[kind]?.[String(episode)] || PLAYBACK_LINKS[showId]?.[kind]?.[String(episode)] || null;
+  } catch { return PLAYBACK_LINKS[showId]?.[kind]?.[String(episode)] || null; }
 }
 
 async function storeAdminInboxRecord(env, kind, payload) {
@@ -1289,7 +1301,7 @@ export default {
         if (!(await verifySiteSessionToken(body.sessionToken, ip, env))) {
           return json({ error: "Site session expired. Please verify again." }, 401, cors);
         }
-        const destination = await getDynamicPlaybackLink(env, body.showId, body.kind, body.episode) || PLAYBACK_LINKS[body.showId]?.[body.kind]?.[String(body.episode)];
+        const destination = await resolvePlaybackLink(env, body.showId, body.kind, body.episode);
         if (!destination) return json({ error: "This episode link is not available." }, 404, cors);
         const token = await createPlaybackRedirectToken(ip, body.showId, body.episode, body.kind, env);
         return json({ url: new URL("/r/" + token, request.url).toString(), expiresIn: PLAYBACK_REDIRECT_TTL_MS / 1000 }, 200, cors);
