@@ -15,7 +15,7 @@ period = 60
 [vars]
 ALLOWED_ORIGINS = "https://deft-alpaca-eb38d5.netlify.app,https://stream.abhinav45685.workers.dev,https://hello.abhinav45685.workers.dev"
 LOG_CHATS = "true"
-LOG_IP = "true"
+LOG_IP = "false"
 TURNSTILE_EXPECTED_ACTION = "streamx_chat"
 DAILY_AI_BUDGET = "250"
 
