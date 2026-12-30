@@ -1265,7 +1265,7 @@ export default {
         }
         const showName = sanitizeLogText(body.showName, 120);
         if (!showName) return json({ error: "Please enter a show name." }, 400, cors);
-        if (!env.GEMINI_API_KEY) return json({ error: "AI discovery is not configured right now." }, 503, cors);
+        if (!env.GEMINI_API_KEY) return json({ error: "Discovery is temporarily unavailable. Please try again later." }, 503, cors);
 
         let budget;
         try { budget = await consumeDailyBudget(env); }
@@ -1304,18 +1304,11 @@ export default {
                 ? sanitizeLogText(providerError.error.message, 240)
                 : "";
             } catch {}
-            if (response.status === 429) {
-              throw new Error("Gemini API quota/rate limit (HTTP 429)" +
-                (providerMessage ? ": " + providerMessage : ". Check the Gemini API quota and billing for this project."));
-            }
-            if (response.status === 403 || response.status === 401) {
-              throw new Error("The AI provider rejected the configured API key or its permissions. Check the Gemini API key in Cloudflare Worker secrets.");
-            }
-            if (response.status === 404) {
-              throw new Error("The configured Gemini research model is unavailable. The backend needs a supported model name.");
-            }
-            throw new Error("Research provider error (HTTP " + response.status + ")" +
-              (providerMessage ? ": " + providerMessage : ". Please check the Gemini API configuration."));
+            console.error("STREAMX discovery provider failure", {
+              status: response.status,
+              detail: providerMessage || "No provider detail supplied"
+            });
+            throw new Error("Discovery is temporarily unavailable. Please try again later.");
           }
           if (!(response.headers.get("Content-Type") || "").toLowerCase().includes("application/json")) throw new Error("Invalid response from research provider.");
           raw = await readBoundedText(response.body, 96 * 1024, controller.signal);
@@ -1348,8 +1341,9 @@ export default {
           : [];
         return json({ ok: true, showName, answer, sources, queries, researchedAt: new Date().toISOString() }, 200, { ...cors, "Cache-Control": "no-store" });
       } catch (err) {
-        if (err?.name === "AbortError") return json({ error: "Research took too long. Please try again." }, 504, cors);
-        return json({ error: err?.message || "Could not research this show." }, Number.isInteger(err?.status) ? err.status : 502, cors);
+        if (err?.name === "AbortError") return json({ error: "Research is taking longer than expected. Please try again." }, 504, cors);
+        console.error("STREAMX discovery request failed", sanitizeLogText(err?.message || "Unknown failure", 240));
+        return json({ error: "We could not complete this search right now. Please try again later." }, 502, cors);
       }
     }
 
