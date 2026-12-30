@@ -13,7 +13,7 @@ limit = 10
 period = 60
 
 [vars]
-ALLOWED_ORIGINS = "https://deft-alpaca-eb38d5.netlify.app,https://stream.abhinav45685.workers.dev"
+ALLOWED_ORIGINS = "https://deft-alpaca-eb38d5.netlify.app,https://stream.abhinav45685.workers.dev,https://hello.abhinav45685.workers.dev"
 LOG_CHATS = "true"
 LOG_IP = "true"
 TURNSTILE_EXPECTED_ACTION = "streamx_chat"
