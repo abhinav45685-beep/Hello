@@ -23,7 +23,8 @@ const TURNSTILE_MAX_AGE_MS = 5 * 60 * 1000;
 const MAX_SEEN_TOKENS = 2000;
 const MAX_STRIKE_ENTRIES = 2000;
 const DEFAULT_DAILY_BUDGET = 250;
-const ALLOWED_TOP_LEVEL_KEYS = new Set(["message", "history", "catalog", "turnstileToken"]);
+const ALLOWED_TOP_LEVEL_KEYS = new Set(["message", "history", "catalog", "turnstileToken", "sessionToken"]);
+const CHAT_SESSION_TTL_MS = 30 * 60 * 1000;
 const ALLOWED_DISCORD_HOSTS = new Set([
   "discord.com",
   "discordapp.com",
@@ -385,8 +386,69 @@ function validatePayload(body) {
     typeof body.turnstileToken === "string" && body.turnstileToken.length <= 4096
       ? body.turnstileToken.trim()
       : "";
+  const sessionToken =
+    typeof body.sessionToken === "string" && body.sessionToken.length <= 2048
+      ? body.sessionToken.trim()
+      : "";
 
-  return { message: trimmedMessage, history: cleanHistory, catalog, turnstileToken };
+  return { message: trimmedMessage, history: cleanHistory, catalog, turnstileToken, sessionToken };
+}
+
+function base64UrlEncode(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlDecode(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("Invalid token encoding");
+  const base64 = value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - value.length % 4) % 4);
+  const binary = atob(base64);
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+
+async function getChatSessionKey(env) {
+  if (!env?.TURNSTILE_SECRET_KEY) throw new Error("Session signing key unavailable");
+  return crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(env.TURNSTILE_SECRET_KEY),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"]
+  );
+}
+
+async function createChatSessionToken(ip, env) {
+  const payload = new TextEncoder().encode(JSON.stringify({
+    exp: Date.now() + CHAT_SESSION_TTL_MS,
+    ip,
+    nonce: crypto.randomUUID()
+  }));
+  const encodedPayload = base64UrlEncode(payload);
+  const key = await getChatSessionKey(env);
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(encodedPayload)));
+  return encodedPayload + "." + base64UrlEncode(signature);
+}
+
+async function verifyChatSessionToken(token, ip, env) {
+  try {
+    if (typeof token !== "string" || token.length > 2048) return false;
+    const parts = token.split(".");
+    if (parts.length !== 2) return false;
+    const key = await getChatSessionKey(env);
+    const valid = await crypto.subtle.verify(
+      "HMAC", key, base64UrlDecode(parts[1]), new TextEncoder().encode(parts[0])
+    );
+    if (!valid) return false;
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+    return Boolean(
+      payload && Number.isSafeInteger(payload.exp) && payload.exp > Date.now() &&
+      payload.exp <= Date.now() + CHAT_SESSION_TTL_MS + 5000 &&
+      payload.ip === ip && typeof payload.nonce === "string" && payload.nonce.length >= 20
+    );
+  } catch {
+    return false;
+  }
 }
 
 async function verifyTurnstileStrict(token, ip, request, env) {
@@ -581,14 +643,22 @@ export default {
     }
 
     try {
-      const { message, history, catalog, turnstileToken } = validatePayload(
+      const { message, history, catalog, turnstileToken, sessionToken } = validatePayload(
         await readBoundedJson(request)
       );
 
-      const turnstile = await verifyTurnstileStrict(turnstileToken, ip, request, env);
-      if (!turnstile.ok) {
-        if (turnstile.status === 403) recordBadStrike(ip);
-        return json({ error: turnstile.error }, turnstile.status, cors);
+      let issuedSessionToken = "";
+      if (sessionToken) {
+        if (!(await verifyChatSessionToken(sessionToken, ip, env))) {
+          return json({ error: "Verification session expired. Please verify again." }, 401, cors);
+        }
+      } else {
+        const turnstile = await verifyTurnstileStrict(turnstileToken, ip, request, env);
+        if (!turnstile.ok) {
+          if (turnstile.status === 403) recordBadStrike(ip);
+          return json({ error: turnstile.error }, turnstile.status, cors);
+        }
+        issuedSessionToken = await createChatSessionToken(ip, env);
       }
 
       let budget;
@@ -705,7 +775,7 @@ export default {
         );
       }
 
-      return json({ reply }, 200, cors);
+      return json({ reply, ...(issuedSessionToken ? { sessionToken: issuedSessionToken } : {}) }, 200, cors);
     } catch (err) {
       const status = Number.isInteger(err?.status) ? err.status : 500;
       if (status === 400 || status === 413 || status === 415) {
