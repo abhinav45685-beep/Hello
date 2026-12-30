@@ -1305,7 +1305,8 @@ export default {
                 : "";
             } catch {}
             if (response.status === 429) {
-              throw new Error("AI research is temporarily rate-limited. Please try again shortly.");
+              throw new Error("Gemini API quota/rate limit (HTTP 429)" +
+                (providerMessage ? ": " + providerMessage : ". Check the Gemini API quota and billing for this project."));
             }
             if (response.status === 403 || response.status === 401) {
               throw new Error("The AI provider rejected the configured API key or its permissions. Check the Gemini API key in Cloudflare Worker secrets.");
