@@ -1454,14 +1454,8 @@ export default {
           }
           issuedSessionToken = await createChatSessionToken(ip, env);
         }
-        let budget;
-        try { budget = await consumeResearchDailyBudget(env); }
-        catch { return json({ error: "Research is temporarily unavailable. Please try again later." }, 503, cors); }
-        if (!budget.allowed) {
-          return json({ error: "Today's STREAMX AI research limit has been reached. Please try again tomorrow." }, 429, {
-            ...cors, "Retry-After": String(budget.retryAfter)
-          });
-        }
+        // Research uses its own API key. Keep Turnstile verification and the
+        // per-IP RATE_LIMITER above, without a separate daily counter.
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 55000);
         let upstream;
