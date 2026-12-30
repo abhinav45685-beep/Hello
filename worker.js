@@ -25,6 +25,7 @@ const MAX_STRIKE_ENTRIES = 2000;
 const DEFAULT_DAILY_BUDGET = 250;
 const ALLOWED_TOP_LEVEL_KEYS = new Set(["message", "history", "catalog", "turnstileToken", "sessionToken"]);
 const CHAT_SESSION_TTL_MS = 30 * 60 * 1000;
+const SITE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const ALLOWED_DISCORD_HOSTS = new Set([
   "discord.com",
   "discordapp.com",
@@ -420,6 +421,7 @@ async function getChatSessionKey(env) {
 
 async function createChatSessionToken(ip, env) {
   const payload = new TextEncoder().encode(JSON.stringify({
+    purpose: "chat",
     exp: Date.now() + CHAT_SESSION_TTL_MS,
     ip,
     nonce: crypto.randomUUID()
@@ -442,7 +444,7 @@ async function verifyChatSessionToken(token, ip, env) {
     if (!valid) return false;
     const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
     return Boolean(
-      payload && Number.isSafeInteger(payload.exp) && payload.exp > Date.now() &&
+      payload && payload.purpose === "chat" && Number.isSafeInteger(payload.exp) && payload.exp > Date.now() &&
       payload.exp <= Date.now() + CHAT_SESSION_TTL_MS + 5000 &&
       payload.ip === ip && typeof payload.nonce === "string" && payload.nonce.length >= 20
     );
@@ -451,7 +453,41 @@ async function verifyChatSessionToken(token, ip, env) {
   }
 }
 
-async function verifyTurnstileStrict(token, ip, request, env) {
+async function createSiteSessionToken(ip, env) {
+  const payload = new TextEncoder().encode(JSON.stringify({
+    purpose: "site",
+    exp: Date.now() + SITE_SESSION_TTL_MS,
+    ip,
+    nonce: crypto.randomUUID()
+  }));
+  const encodedPayload = base64UrlEncode(payload);
+  const key = await getChatSessionKey(env);
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(encodedPayload)));
+  return encodedPayload + "." + base64UrlEncode(signature);
+}
+
+async function verifySiteSessionToken(token, ip, env) {
+  try {
+    if (typeof token !== "string" || token.length > 2048) return false;
+    const parts = token.split(".");
+    if (parts.length !== 2) return false;
+    const key = await getChatSessionKey(env);
+    const valid = await crypto.subtle.verify(
+      "HMAC", key, base64UrlDecode(parts[1]), new TextEncoder().encode(parts[0])
+    );
+    if (!valid) return false;
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+    return Boolean(
+      payload && payload.purpose === "site" && Number.isSafeInteger(payload.exp) &&
+      payload.exp > Date.now() && payload.exp <= Date.now() + SITE_SESSION_TTL_MS + 5000 &&
+      payload.ip === ip && typeof payload.nonce === "string" && payload.nonce.length >= 20
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function verifyTurnstileStrict(token, ip, request, env, actionOverride) {
   if (!env?.TURNSTILE_SECRET_KEY) {
     return { ok: false, status: 503, error: "Service temporarily unavailable" };
   }
@@ -507,10 +543,11 @@ async function verifyTurnstileStrict(token, ip, request, env) {
       }
     }
 
-    const expectedAction =
+    const expectedAction = actionOverride || (
       typeof env.TURNSTILE_EXPECTED_ACTION === "string" && env.TURNSTILE_EXPECTED_ACTION.trim()
         ? env.TURNSTILE_EXPECTED_ACTION.trim()
-        : "streamx_chat";
+        : "streamx_chat"
+    );
     if (typeof data.action !== "string" || data.action !== expectedAction) {
       return { ok: false, status: 403, error: "Verification action mismatch." };
     }
@@ -636,6 +673,39 @@ export default {
       }
     } catch {
       return json({ error: "Service temporarily unavailable" }, 503, cors);
+    }
+
+    const requestPath = new URL(request.url).pathname;
+    if (requestPath === "/site-session") {
+      try {
+        const body = await readBoundedJson(request);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).some((key) => !["turnstileToken", "sessionToken"].includes(key))) {
+          return json({ error: "Invalid request." }, 400, cors);
+        }
+        if (typeof body.sessionToken === "string" && body.sessionToken) {
+          const valid = await verifySiteSessionToken(body.sessionToken, ip, env);
+          return valid
+            ? json({ valid: true }, 200, cors)
+            : json({ error: "Site session expired." }, 401, cors);
+        }
+        const token = typeof body.turnstileToken === "string" && body.turnstileToken.length <= 4096
+          ? body.turnstileToken.trim()
+          : "";
+        const checked = await verifyTurnstileStrict(token, ip, request, env, "streamx_site_access");
+        if (!checked.ok) {
+          if (checked.status === 403) recordBadStrike(ip);
+          return json({ error: checked.error }, checked.status, cors);
+        }
+        return json({ valid: true, sessionToken: await createSiteSessionToken(ip, env) }, 200, cors);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) ? err.status : 500;
+        if (status === 400 || status === 413 || status === 415) recordBadStrike(ip);
+        return json({ error: status === 413 ? "Request too large." : "Site verification unavailable." }, status, cors);
+      }
+    }
+    if (requestPath !== "/" && requestPath !== "") {
+      return json({ error: "Not found" }, 404, cors);
     }
 
     if (!env?.GEMINI_API_KEY) {
