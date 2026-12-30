@@ -1398,7 +1398,7 @@ export default {
         if (!env?.RESEARCH_GEMINI_API_KEY) {
           return json({ error: "Show research is being set up. Please try again later." }, 503, cors);
         }
-        const showName = body.showName.trim().replace(/[\\u0000-\\u001f\\u007f]/g, "").slice(0, 120);
+        const showName = body.showName.trim().replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 120);
         let issuedSessionToken = "";
         if (body.sessionToken) {
           if (!(await verifyChatSessionToken(body.sessionToken, ip, env))) {
