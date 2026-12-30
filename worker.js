@@ -1020,7 +1020,13 @@ export default {
         if (body.action === "getCatalogueInventory") {
           const managedShows = Array.isArray(data.shows) ? data.shows : [];
           const liveShows = Array.isArray(data.catalogueSnapshot) ? data.catalogueSnapshot : [];
-          return json({ ok: true, liveShows: liveShows.filter(s => !data.hiddenShows.includes(s.id)).map(s => ({ ...s, total: Number.isInteger(data.episodeCounts[s.id]) ? data.episodeCounts[s.id] : s.total })), managedShows, links: data.links, disabledLinks: data.disabledLinks, episodeCounts: data.episodeCounts, hiddenShows: data.hiddenShows }, 200, { ...cors, "Cache-Control": "no-store" });
+          const linkInventory = {};
+          for (const [id, kinds] of Object.entries(PLAYBACK_LINKS)) linkInventory[id] = { play: { ...(kinds.play || {}) }, dl: { ...(kinds.dl || {}) }, genDl: { ...(kinds.genDl || {}) } };
+          for (const [id, kinds] of Object.entries(data.links)) {
+            linkInventory[id] = linkInventory[id] || { play: {}, dl: {}, genDl: {} };
+            for (const kind of ["play","dl","genDl"]) Object.assign(linkInventory[id][kind], kinds?.[kind] || {});
+          }
+          return json({ ok: true, liveShows: liveShows.filter(s => !data.hiddenShows.includes(s.id)).map(s => ({ ...s, total: Number.isInteger(data.episodeCounts[s.id]) ? data.episodeCounts[s.id] : s.total })), managedShows, links: linkInventory, disabledLinks: data.disabledLinks, episodeCounts: data.episodeCounts, hiddenShows: data.hiddenShows }, 200, { ...cors, "Cache-Control": "no-store" });
         }
         if (body.action === "addShow") {
           const raw = body.show;
