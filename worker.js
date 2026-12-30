@@ -591,7 +591,13 @@ export default {
         return json({ error: turnstile.error }, turnstile.status, cors);
       }
 
-      const budget = await consumeDailyBudget(env);
+      let budget;
+      try {
+        budget = await consumeDailyBudget(env);
+      } catch {
+        // Fail closed: never call Gemini if the shared counter is unavailable.
+        return json({ error: "Usage control temporarily unavailable." }, 503, cors);
+      }
       if (!budget.allowed) {
         return json({ error: "Daily AI usage limit reached. Please try again tomorrow." }, 429, {
           ...cors,
