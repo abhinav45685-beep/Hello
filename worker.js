@@ -142,6 +142,35 @@ async function consumeDailyBudget(env) {
     : { allowed: false, retryAfter: secondsUntilUtcMidnight() };
 }
 
+function getResearchDailyLimit(env) {
+  const parsed = Number.parseInt(String(env?.RESEARCH_DAILY_BUDGET ?? 50), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 50;
+  return Math.min(parsed, 10000);
+}
+
+async function consumeResearchDailyBudget(env) {
+  const limit = getResearchDailyLimit(env);
+  const day = new Date().toISOString().slice(0, 10);
+  if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") {
+    throw new Error("Daily budget binding unavailable");
+  }
+  const id = env.DAILY_BUDGET.idFromName("streamx-global-daily-budget");
+  const stub = env.DAILY_BUDGET.get(id);
+  const response = await stub.fetch("https://daily-budget.internal/consume-research", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ day, limit }),
+  });
+  if (!response.ok) throw new Error("Research budget service unavailable");
+  const result = await response.json();
+  if (!result || typeof result.allowed !== "boolean") {
+    throw new Error("Invalid research budget response");
+  }
+  return result.allowed
+    ? { allowed: true }
+    : { allowed: false, retryAfter: secondsUntilUtcMidnight() };
+}
+
 function normalizeOrigin(entry) {
   if (!entry || entry === "*") return null;
   try {
@@ -674,6 +703,7 @@ export class DailyBudget {
     this.ctx = ctx;
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS daily_ai_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS daily_research_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_site_data (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_show_requests (request_id TEXT PRIMARY KEY, recipient_hash TEXT NOT NULL, show_name TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)");
@@ -693,6 +723,18 @@ export class DailyBudget {
       }
       const rows = this.sql.exec(
         "INSERT INTO daily_ai_usage (day, count) VALUES (?, 1) " +
+        "ON CONFLICT(day) DO UPDATE SET count = count + 1 WHERE count < ? RETURNING count",
+        body.day, body.limit
+      ).toArray();
+      return Response.json({ allowed: rows.length === 1 });
+    }
+    if (path === "/consume-research") {
+      if (!body || typeof body.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(body.day) ||
+          !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 10000) {
+        return new Response("Bad request", { status: 400 });
+      }
+      const rows = this.sql.exec(
+        "INSERT INTO daily_research_usage (day, count) VALUES (?, 1) " +
         "ON CONFLICT(day) DO UPDATE SET count = count + 1 WHERE count < ? RETURNING count",
         body.day, body.limit
       ).toArray();
@@ -1413,7 +1455,7 @@ export default {
           issuedSessionToken = await createChatSessionToken(ip, env);
         }
         let budget;
-        try { budget = await consumeDailyBudget(env); }
+        try { budget = await consumeResearchDailyBudget(env); }
         catch { return json({ error: "Research is temporarily unavailable. Please try again later." }, 503, cors); }
         if (!budget.allowed) {
           return json({ error: "Today's STREAMX AI research limit has been reached. Please try again tomorrow." }, 429, {
