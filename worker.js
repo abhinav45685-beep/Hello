@@ -553,10 +553,10 @@ async function verifyPlaybackRedirectToken(token, ip, env) {
     if (!payload || payload.purpose !== "playback" || payload.ip !== ip ||
         !Number.isSafeInteger(payload.exp) || payload.exp <= Date.now() ||
         payload.exp > Date.now() + PLAYBACK_REDIRECT_TTL_MS + 5000 ||
-        !PLAYBACK_LINKS[payload.showId] || !["play", "dl", "genDl"].includes(payload.kind) ||
+        !/^[a-z0-9-]{2,48}$/.test(payload.showId || "") || !["play", "dl", "genDl"].includes(payload.kind) ||
         !Number.isInteger(payload.episode) || payload.episode < 1 || payload.episode > 99 ||
         typeof payload.nonce !== "string" || payload.nonce.length < 20) return null;
-    const destination = PLAYBACK_LINKS[payload.showId][payload.kind]?.[String(payload.episode)];
+    const destination = await getDynamicPlaybackLink(env, payload.showId, payload.kind, payload.episode) || PLAYBACK_LINKS[payload.showId]?.[payload.kind]?.[String(payload.episode)];
     if (!destination) return null;
     const parsed = new URL(destination);
     if (parsed.protocol !== "https:" || !["xcloud1.space", "xcloud1.sbs", "new13.xcloud.asia"].includes(parsed.hostname)) return null;
@@ -675,6 +675,7 @@ export class DailyBudget {
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS daily_ai_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_site_data (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
   }
 
   async fetch(request) {
@@ -696,6 +697,19 @@ export class DailyBudget {
       return Response.json({ allowed: rows.length === 1 });
     }
 
+    if (path === "/site-read") {
+      const rows = this.sql.exec("SELECT key, value FROM streamx_site_data").toArray();
+      const data = {};
+      for (const row of rows) { try { data[row.key] = JSON.parse(row.value); } catch {} }
+      return Response.json(data);
+    }
+    if (path === "/site-write") {
+      if (!body || typeof body.key !== "string" || !["shows", "links", "announcement"].includes(body.key)) return new Response("Bad request", { status: 400 });
+      const value = JSON.stringify(body.value);
+      if (value.length > 100000) return new Response("Value too large", { status: 413 });
+      this.sql.exec("INSERT INTO streamx_site_data (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", body.key, value);
+      return Response.json({ ok: true });
+    }
     if (path === "/append") {
       if (!body || !["chat", "show"].includes(body.kind) || typeof body.payload !== "object" ||
           body.payload === null || Array.isArray(body.payload) || typeof body.createdAt !== "string" ||
@@ -724,6 +738,29 @@ export class DailyBudget {
     }
     return new Response("Not found", { status: 404 });
   }
+}
+
+const STREAMX_MEDIA_HOSTS = new Set(["xcloud1.space", "xcloud1.sbs", "new13.xcloud.asia"]);
+async function readSiteData(env) {
+  if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") throw new Error("Site storage unavailable");
+  const stub = env.DAILY_BUDGET.get(env.DAILY_BUDGET.idFromName("streamx-global-daily-budget"));
+  const response = await stub.fetch("https://daily-budget.internal/site-read", { method: "POST", body: "{}" });
+  if (!response.ok) throw new Error("Site storage unavailable");
+  return await response.json();
+}
+async function writeSiteData(env, key, value) {
+  if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") throw new Error("Site storage unavailable");
+  const stub = env.DAILY_BUDGET.get(env.DAILY_BUDGET.idFromName("streamx-global-daily-budget"));
+  const response = await stub.fetch("https://daily-budget.internal/site-write", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key, value })
+  });
+  if (!response.ok) throw new Error("Site storage write failed");
+}
+async function getDynamicPlaybackLink(env, showId, kind, episode) {
+  try {
+    const data = await readSiteData(env);
+    return data?.links?.[showId]?.[kind]?.[String(episode)] || null;
+  } catch { return null; }
 }
 
 async function storeAdminInboxRecord(env, kind, payload) {
@@ -873,6 +910,66 @@ export default {
       } catch (err) {
         const status = Number.isInteger(err?.status) ? err.status : 500;
         return json({ error: status === 413 ? "Request too large." : "Could not load admin overview." }, status, cors);
+      }
+    }
+    if (request.method === "GET" && requestPath === "/site-data") {
+      try {
+        const data = await readSiteData(env);
+        return json({ shows: Array.isArray(data.shows) ? data.shows : [], links: data.links && typeof data.links === "object" ? data.links : {}, announcement: typeof data.announcement === "string" ? data.announcement : "" }, 200, { ...cors, "Cache-Control": "no-store" });
+      } catch { return json({ error: "Site content is temporarily unavailable." }, 503, cors); }
+    }
+    if (requestPath === "/admin-site-control") {
+      try {
+        const body = await readBoundedJson(request);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            typeof body.token !== "string" || body.token.length > 2048 ||
+            typeof body.action !== "string" || !["addShow", "setLink", "setAnnouncement"].includes(body.action)) {
+          return json({ error: "Invalid site-control request." }, 400, cors);
+        }
+        if (!await verifyAdminSessionToken(body.token, ip, env)) return json({ error: "Admin session expired. Sign in again." }, 401, cors);
+        const data = await readSiteData(env);
+        data.shows = Array.isArray(data.shows) ? data.shows : [];
+        data.links = data.links && typeof data.links === "object" ? data.links : {};
+        if (body.action === "addShow") {
+          const s = body.show;
+          if (!s || typeof s !== "object" || Array.isArray(s) ||
+              typeof s.id !== "string" || !/^[a-z0-9-]{2,48}$/.test(s.id) ||
+              typeof s.title !== "string" || !s.title.trim() || s.title.length > 100 ||
+              typeof s.native !== "string" || s.native.length > 100 ||
+              typeof s.cat !== "string" || !["cdrama", "kdrama", "jdrama", "other"].includes(s.cat) ||
+              !Number.isInteger(s.total) || s.total < 1 || s.total > 99 ||
+              typeof s.genres !== "string" || s.genres.length > 140 ||
+              typeof s.cast !== "string" || s.cast.length > 240 ||
+              typeof s.synopsis !== "string" || s.synopsis.length > 900 ||
+              typeof s.banner !== "string" || s.banner.length > 120) return json({ error: "Check the show details and try again." }, 400, cors);
+          if (data.shows.some(x => x.id === s.id) || PLAYBACK_LINKS[s.id]) return json({ error: "That show ID already exists." }, 409, cors);
+          data.shows.push({ id:s.id,title:s.title.trim(),native:s.native.trim(),cat:s.cat,total:s.total,genres:s.genres.trim(),cast:s.cast.trim(),synopsis:s.synopsis.trim(),banner:s.banner.trim(),blurbs:{},linkAvailability:{play:[],dl:[],genDl:[]} });
+          await writeSiteData(env, "shows", data.shows);
+          return json({ ok:true, showId:s.id }, 200, cors);
+        }
+        if (body.action === "setLink") {
+          const { showId, episode, kind, url } = body;
+          if (typeof showId !== "string" || !/^[a-z0-9-]{2,48}$/.test(showId) ||
+              !Number.isInteger(episode) || episode < 1 || episode > 99 ||
+              !["play","dl","genDl"].includes(kind) || typeof url !== "string" || url.length > 2048) return json({ error: "Invalid episode link details." }, 400, cors);
+          const showExists = data.shows.some(x=>x.id===showId) || Boolean(PLAYBACK_LINKS[showId]);
+          if (!showExists) return json({ error: "Add the show before adding its episode links." }, 404, cors);
+          let parsed;
+          try { parsed = new URL(url.trim()); } catch { return json({ error: "Enter a valid HTTPS link." }, 400, cors); }
+          if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || !STREAMX_MEDIA_HOSTS.has(parsed.hostname.toLowerCase())) return json({ error: "This host isn't on STREAMX's approved media-host list." }, 400, cors);
+          data.links[showId] = data.links[showId] || { play:{}, dl:{}, genDl:{} };
+          data.links[showId][kind] = data.links[showId][kind] || {};
+          data.links[showId][kind][String(episode)] = parsed.href;
+          await writeSiteData(env, "links", data.links);
+          return json({ ok:true }, 200, cors);
+        }
+        const message = typeof body.message === "string" ? body.message.trim() : "";
+        if (message.length > 400 || (message && message.length < 2)) return json({ error: "Announcement must be 2–400 characters." }, 400, cors);
+        await writeSiteData(env, "announcement", message);
+        return json({ ok:true, active:Boolean(message) }, 200, cors);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) ? err.status : 500;
+        return json({ error: status === 413 ? "Request too large." : "Could not update site content." }, status, cors);
       }
     }
     if (requestPath === "/admin-inbox") {
@@ -1084,7 +1181,7 @@ export default {
         if (!(await verifySiteSessionToken(body.sessionToken, ip, env))) {
           return json({ error: "Site session expired. Please verify again." }, 401, cors);
         }
-        const destination = PLAYBACK_LINKS[body.showId]?.[body.kind]?.[String(body.episode)];
+        const destination = await getDynamicPlaybackLink(env, body.showId, body.kind, body.episode) || PLAYBACK_LINKS[body.showId]?.[body.kind]?.[String(body.episode)];
         if (!destination) return json({ error: "This episode link is not available." }, 404, cors);
         const token = await createPlaybackRedirectToken(ip, body.showId, body.episode, body.kind, env);
         return json({ url: new URL("/r/" + token, request.url).toString(), expiresIn: PLAYBACK_REDIRECT_TTL_MS / 1000 }, 200, cors);
