@@ -26,6 +26,8 @@ const DEFAULT_DAILY_BUDGET = 250;
 const ALLOWED_TOP_LEVEL_KEYS = new Set(["message", "history", "catalog", "turnstileToken", "sessionToken"]);
 const CHAT_SESSION_TTL_MS = 30 * 60 * 1000;
 const SITE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const PLAYBACK_LINKS = {"first-frost":{"play":{"1":"https://xcloud1.space/stream_5af9dd169a40e44","2":"https://xcloud1.space/stream_e33dc6f6fdba723","3":"https://xcloud1.space/stream_e33dc6f6fdba723","4":"https://xcloud1.space/stream_33df1fe998870ba","5":"https://xcloud1.space/stream_13cdcb7be2cee30","6":"https://xcloud1.space/stream_046dc8c8d79a101","7":"https://xcloud1.space/stream_7b071d177cb77eb","8":"https://xcloud1.space/stream_1aa84c9e32e6d99"},"genDl":{"1":"https://xcloud1.sbs/5af9dd169a40e44?token=ASvZeXGKmq00iJ0y8whIYHYwziHfM1Zl6fMRAgpFtQwmXgpRpZmEH5v5cmLm6bxECG456LTf8T2U5Iqj4WYXAjcb9CugAloFCVkgIFMszpusunRAOm0KPDDMiMMjAar9phN0KxlwKnp1FK5p9i5GNff","2":"https://xcloud1.sbs/7ea643d647d4491?token=TrAiErp0osxeIqg7elWNnha3T6sRbfk4sM5VqFqjK2alOTP1gjv1xrYOnGWqcR59Vy0YAZGDXxDHlo6hIywrfLWdc7Iy7ag6lh5f3EPDxr7UdZEcogpQqbcHuz7JwHcPGPV5L3IdQSUt6OEA","3":"https://xcloud1.sbs/e33dc6f6fdba723?token=2Wv8iM94nfOjepVWYzbDAIjkOghk9c5zdhRnH79ctY3shEON717f0XIxeIJWN03DCSKJsXckBz5XqZ4UTGZelXpxtMPlJniFek9IGzfyZYPJtVif1caupMeO1ilDGKY3XoW9xdPwegfOqbPaQPbAV0","4":"https://xcloud1.sbs/33df1fe998870ba?token=1bKzPRZpeEV3Mmwcybvjz8zES8WhtJj6Da1IAHwUBHzg5UDdV5MtoGlpaHARHWiqOYzdmmZp2RLL9gh50QLUQ9I1UnFnLcOqvhzlF8d55gSCF4cqHcHzYl0uFxgbiKnqIn19adb1cF6JVk3M2a","5":"https://xcloud1.sbs/13cdcb7be2cee30?token=9kbcGZbubq25UlMgxDsGYzhVfnhZynLUhWGFx0rFdWLL6UCjRPmmY9eNxxiifvKDO6ca3EuY8xpGX937wN4rUC57LGMvJvVEdpL57FBDOJWLxlfrFCTX00mybacA6xLwy1SiuroAB0rO6gS","6":"https://xcloud1.sbs/046dc8c8d79a101?token=RVw0iUgqTM4ygo6E6zGatozssjXIDo2yTwx4TmJWImzoCdf4GuDDm1PALlUBs5jbYv9tFA49pmUNpQXKqIeKCWgyzIVCEYQhsvJMGVTeUxXJtEzcTKBpuuTNO0Ikr17yApxZ","7":"https://xcloud1.sbs/7b071d177cb77eb?token=7N7XrtxRMwzxtukGVIXdCC0izYCbZmQ707DUTm4VOt15pKS6Z7lO1cbDvhd0qhqIJtpUI6QgY9JjwjYzpwnKJJXVCO8GA4B1qgzrNV8FAn7yNQFVxIcZTruhQDLIWMEhb4Rwb3Z3vJCFldH","8":"https://xcloud1.sbs/1aa84c9e32e6d99?token=2V818wDM6QanKOlJ7E3hcXtYATY64vAd94pyAIp1b7L9UQGCpqr50rfffdYPU40enM77zqHj0INMtij1rc0XjmOf9PaSas2zrGmBN78m1zIF95aixBnM01gqF1kDQtLWVeTkZvkkaFG2Gi34pvp"},"dl":{}}};
+const PLAYBACK_REDIRECT_TTL_MS = 2 * 60 * 1000;
 const ALLOWED_DISCORD_HOSTS = new Set([
   "discord.com",
   "discordapp.com",
@@ -487,6 +489,48 @@ async function verifySiteSessionToken(token, ip, env) {
   }
 }
 
+
+async function createPlaybackRedirectToken(ip, showId, episode, kind, env) {
+  const payload = new TextEncoder().encode(JSON.stringify({
+    purpose: "playback",
+    exp: Date.now() + PLAYBACK_REDIRECT_TTL_MS,
+    ip,
+    showId,
+    episode,
+    kind,
+    nonce: crypto.randomUUID()
+  }));
+  const encodedPayload = base64UrlEncode(payload);
+  const key = await getChatSessionKey(env);
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(encodedPayload)));
+  return encodedPayload + "." + base64UrlEncode(signature);
+}
+
+async function verifyPlaybackRedirectToken(token, ip, env) {
+  try {
+    if (typeof token !== "string" || token.length > 2048) return null;
+    const parts = token.split(".");
+    if (parts.length !== 2) return null;
+    const key = await getChatSessionKey(env);
+    const valid = await crypto.subtle.verify("HMAC", key, base64UrlDecode(parts[1]), new TextEncoder().encode(parts[0]));
+    if (!valid) return null;
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+    if (!payload || payload.purpose !== "playback" || payload.ip !== ip ||
+        !Number.isSafeInteger(payload.exp) || payload.exp <= Date.now() ||
+        payload.exp > Date.now() + PLAYBACK_REDIRECT_TTL_MS + 5000 ||
+        !PLAYBACK_LINKS[payload.showId] || !["play", "dl", "genDl"].includes(payload.kind) ||
+        !Number.isInteger(payload.episode) || payload.episode < 1 || payload.episode > 99 ||
+        typeof payload.nonce !== "string" || payload.nonce.length < 20) return null;
+    const destination = PLAYBACK_LINKS[payload.showId][payload.kind]?.[String(payload.episode)];
+    if (!destination) return null;
+    const parsed = new URL(destination);
+    if (parsed.protocol !== "https:" || !["xcloud1.space", "xcloud1.sbs"].includes(parsed.hostname)) return null;
+    return destination;
+  } catch {
+    return null;
+  }
+}
+
 async function verifyTurnstileStrict(token, ip, request, env, actionOverride) {
   if (!env?.TURNSTILE_SECRET_KEY) {
     return { ok: false, status: 503, error: "Service temporarily unavailable" };
@@ -638,6 +682,22 @@ export class DailyBudget {
 
 export default {
   async fetch(request, env, ctx) {
+    const requestUrl = new URL(request.url);
+    if (request.method === "GET" && requestUrl.pathname.startsWith("/r/")) {
+      const ip = request.headers.get("CF-Connecting-IP") || "";
+      if (!ip) return new Response("Unavailable", { status: 503, headers: { "Cache-Control": "no-store" } });
+      const destination = await verifyPlaybackRedirectToken(requestUrl.pathname.slice(3), ip, env);
+      if (!destination) return new Response("This playback link is invalid or expired.", {
+        status: 403,
+        headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" }
+      });
+      return new Response(null, { status: 302, headers: {
+        Location: destination,
+        "Cache-Control": "no-store, max-age=0",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff"
+      }});
+    }
     const cors = corsHeaders(request, env);
     if (request.method === "OPTIONS") {
       return cors
@@ -704,6 +764,30 @@ export default {
         return json({ error: status === 413 ? "Request too large." : "Site verification unavailable." }, status, cors);
       }
     }
+    if (requestPath === "/resolve-link") {
+      try {
+        const body = await readBoundedJson(request);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).some((key) => !["sessionToken", "showId", "episode", "kind"].includes(key)) ||
+            typeof body.sessionToken !== "string" || body.sessionToken.length > 2048 ||
+            typeof body.showId !== "string" || !/^[a-z0-9-]{1,64}$/.test(body.showId) ||
+            !Number.isInteger(body.episode) || body.episode < 1 || body.episode > 99 ||
+            !["play", "dl", "genDl"].includes(body.kind)) {
+          return json({ error: "Invalid playback request." }, 400, cors);
+        }
+        if (!(await verifySiteSessionToken(body.sessionToken, ip, env))) {
+          return json({ error: "Site session expired. Please verify again." }, 401, cors);
+        }
+        const destination = PLAYBACK_LINKS[body.showId]?.[body.kind]?.[String(body.episode)];
+        if (!destination) return json({ error: "This episode link is not available." }, 404, cors);
+        const token = await createPlaybackRedirectToken(ip, body.showId, body.episode, body.kind, env);
+        return json({ url: new URL("/r/" + token, request.url).toString(), expiresIn: PLAYBACK_REDIRECT_TTL_MS / 1000 }, 200, cors);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) ? err.status : 500;
+        return json({ error: status === 413 ? "Request too large." : "Could not prepare playback link." }, status, cors);
+      }
+    }
+
     if (requestPath !== "/" && requestPath !== "") {
       return json({ error: "Not found" }, 404, cors);
     }
