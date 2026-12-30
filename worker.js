@@ -961,20 +961,32 @@ export default {
           return json({ ok: true }, 200, cors);
         }
         if (body.action === "addShow") {
-          const s = body.show;
-          if (!s || typeof s !== "object" || Array.isArray(s) ||
-              typeof s.id !== "string" || !/^[a-z0-9-]{2,48}$/.test(s.id) ||
-              typeof s.title !== "string" || !s.title.trim() || s.title.length > 100 ||
-              typeof s.native !== "string" || s.native.length > 100 ||
-              typeof s.cat !== "string" || !["cdrama", "kdrama", "jdrama", "other"].includes(s.cat) ||
-              !Number.isInteger(s.total) || s.total < 1 || s.total > 99 ||
-              typeof s.genres !== "string" || s.genres.length > 140 ||
-              typeof s.cast !== "string" || s.cast.length > 240 ||
-              typeof s.synopsis !== "string" || s.synopsis.length > 900 ||
-              typeof s.banner !== "string" || s.banner.length > 120) return json({ error: "Check the show details and try again." }, 400, cors);
+          const raw = body.show;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+            return json({ error: "Show details are missing. Please complete the form and try again." }, 400, cors);
+          }
+          const clean = (value) => typeof value === "string" ? value.trim() : "";
+          const s = {
+            id: clean(raw.id).toLowerCase(),
+            title: clean(raw.title),
+            native: clean(raw.native),
+            cat: clean(raw.cat),
+            total: Number(raw.total),
+            genres: clean(raw.genres),
+            cast: clean(raw.cast),
+            synopsis: clean(raw.synopsis),
+            banner: clean(raw.banner)
+          };
+          if (!/^[a-z0-9-]{2,48}$/.test(s.id)) return json({ error: "Show ID must be 2–48 characters using lowercase letters, numbers or hyphens (example: moonlight-2026)." }, 400, cors);
+          if (!s.title || s.title.length > 100) return json({ error: "Enter a show title (maximum 100 characters)." }, 400, cors);
+          if (s.native.length > 100 || s.genres.length > 140 || s.cast.length > 240 || s.synopsis.length > 900 || s.banner.length > 120) {
+            return json({ error: "One of the optional show details is too long. Shorten it and try again." }, 400, cors);
+          }
+          if (!["cdrama", "kdrama", "jdrama", "other"].includes(s.cat)) return json({ error: "Choose a valid show category." }, 400, cors);
+          if (!Number.isInteger(s.total) || s.total < 1 || s.total > 99) return json({ error: "Total episodes must be a whole number from 1 to 99." }, 400, cors);
           if (data.shows.length >= 100) return json({ error: "The catalogue limit of 100 managed shows has been reached." }, 409, cors);
           if (data.shows.some(x => x.id === s.id) || PLAYBACK_LINKS[s.id]) return json({ error: "That show ID already exists." }, 409, cors);
-          data.shows.push({ id:s.id,title:s.title.trim(),native:s.native.trim(),cat:s.cat,total:s.total,genres:s.genres.trim(),cast:s.cast.trim(),synopsis:s.synopsis.trim(),banner:s.banner.trim(),blurbs:{},linkAvailability:{play:[],dl:[],genDl:[]} });
+          data.shows.push({ id:s.id,title:s.title,native:s.native,cat:s.cat,total:s.total,genres:s.genres,cast:s.cast,synopsis:s.synopsis,banner:s.banner,blurbs:{},linkAvailability:{play:[],dl:[],genDl:[]} });
           await writeSiteData(env, "shows", data.shows);
           return json({ ok:true, showId:s.id }, 200, cors);
         }
