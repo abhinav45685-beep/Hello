@@ -29,7 +29,7 @@ function json(data, status, extra = {}) {
 function allowedOrigins(env) {
   const raw = typeof env.ALLOWED_ORIGINS === "string"
     ? env.ALLOWED_ORIGINS
-    : "https://deft-alpaca-eb38d5.netlify.app";
+    : "https://deft-alpaca-eb38d5.netlify.app,https://hello.abhinav45685.workers.dev";
   return new Set(raw.split(",").map(x => x.trim()).filter(Boolean));
 }
 
