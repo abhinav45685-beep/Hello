@@ -908,33 +908,31 @@ export default {
     }
     if (!cors) return json({ error: "Origin not allowed" }, 403);
 
-    // Fail closed if RATE_LIMITER binding is missing or throws.
-    if (!env?.RATE_LIMITER || typeof env.RATE_LIMITER.limit !== "function") {
-      return json({ error: "Service temporarily unavailable" }, 503, cors);
-    }
-    const ip = request.headers.get("CF-Connecting-IP");
-    if (!ip) return json({ error: "Service temporarily unavailable" }, 503, cors);
-
-    if (isBlockedForAbuse(ip)) {
-      return json({ error: "Too many invalid requests. Try again later." }, 429, {
-        ...cors,
-        "Retry-After": "300",
-      });
-    }
-
-    try {
-      // Keep show research traffic in its own rate-limit bucket so ordinary
-      // chatbot usage cannot consume the research allowance.
-      const rateKey = requestPath === "/research" ? "research:" + ip : "general:" + ip;
-      const rate = await env.RATE_LIMITER.limit({ key: rateKey });
-      if (!rate || rate.success !== true) {
-        return json({ error: "Too many requests. Please try again later." }, 429, {
+    // The independent /research endpoint intentionally has no Turnstile,
+    // chat-session, IP-strike, daily-budget, or rate-limiter dependency.
+    // All other Worker routes retain their existing protections.
+    const ip = request.headers.get("CF-Connecting-IP") || "";
+    if (requestPath !== "/research") {
+      if (!env?.RATE_LIMITER || typeof env.RATE_LIMITER.limit !== "function" || !ip) {
+        return json({ error: "Service temporarily unavailable" }, 503, cors);
+      }
+      if (isBlockedForAbuse(ip)) {
+        return json({ error: "Too many invalid requests. Try again later." }, 429, {
           ...cors,
-          "Retry-After": "60",
+          "Retry-After": "300",
         });
       }
-    } catch {
-      return json({ error: "Service temporarily unavailable" }, 503, cors);
+      try {
+        const rate = await env.RATE_LIMITER.limit({ key: "general:" + ip });
+        if (!rate || rate.success !== true) {
+          return json({ error: "Too many requests. Please try again later." }, 429, {
+            ...cors,
+            "Retry-After": "60",
+          });
+        }
+      } catch {
+        return json({ error: "Service temporarily unavailable" }, 503, cors);
+      }
     }
 
     if (requestPath === "/admin-login") {
@@ -1434,31 +1432,16 @@ export default {
       try {
         const body = await readBoundedJson(request);
         if (!body || typeof body !== "object" || Array.isArray(body) ||
-            Object.keys(body).some((key) => !["showName", "turnstileToken", "sessionToken"].includes(key)) ||
-            typeof body.showName !== "string" || body.showName.trim().length < 1 || body.showName.length > 120 ||
-            (body.turnstileToken !== undefined && (typeof body.turnstileToken !== "string" || body.turnstileToken.length > 4096)) ||
-            (body.sessionToken !== undefined && (typeof body.sessionToken !== "string" || body.sessionToken.length > 2048))) {
+            Object.keys(body).some((key) => key !== "showName") ||
+            typeof body.showName !== "string" || body.showName.trim().length < 1 || body.showName.length > 120) {
           return json({ error: "Enter a valid show name and try again." }, 400, cors);
         }
         if (!env?.RESEARCH_GEMINI_API_KEY) {
           return json({ error: "Show research is being set up. Please try again later." }, 503, cors);
         }
         const showName = body.showName.trim().replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 120);
-        let issuedSessionToken = "";
-        if (body.sessionToken) {
-          if (!(await verifyChatSessionToken(body.sessionToken, ip, env))) {
-            return json({ error: "Verification session expired. Please verify again." }, 401, cors);
-          }
-        } else {
-          const turnstile = await verifyTurnstileStrict(body.turnstileToken || "", ip, request, env);
-          if (!turnstile.ok) {
-            if (turnstile.status === 403) recordBadStrike(ip);
-            return json({ error: turnstile.error }, turnstile.status, cors);
-          }
-          issuedSessionToken = await createChatSessionToken(ip, env);
-        }
-        // Research uses its own API key. Keep Turnstile verification and the
-        // per-IP RATE_LIMITER above, without a separate daily counter.
+        // Fully independent research flow: show name + fixed prompt -> dedicated Gemini key.
+        // No chatbot verification/session or shared usage counters are involved.
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 55000);
         let upstream;
@@ -1507,7 +1490,7 @@ export default {
         }
         const searchEntryPoint = typeof grounding.searchEntryPoint?.renderedContent === "string"
           ? grounding.searchEntryPoint.renderedContent.slice(0, 12000) : "";
-        return json({ ok: true, reply, sources, searchEntryPoint, sessionToken: issuedSessionToken }, 200, { ...cors, "Cache-Control": "no-store" });
+        return json({ ok: true, reply, sources, searchEntryPoint }, 200, { ...cors, "Cache-Control": "no-store" });
       } catch (err) {
         const status = Number.isInteger(err?.status) ? err.status : (err?.name === "AbortError" ? 504 : 500);
         console.error("STREAMX research request failed", sanitizeLogText(err?.message || "unknown", 300));
