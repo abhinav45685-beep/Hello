@@ -923,7 +923,10 @@ export default {
     }
 
     try {
-      const rate = await env.RATE_LIMITER.limit({ key: ip });
+      // Keep show research traffic in its own rate-limit bucket so ordinary
+      // chatbot usage cannot consume the research allowance.
+      const rateKey = requestPath === "/research" ? "research:" + ip : "general:" + ip;
+      const rate = await env.RATE_LIMITER.limit({ key: rateKey });
       if (!rate || rate.success !== true) {
         return json({ error: "Too many requests. Please try again later." }, 429, {
           ...cors,
