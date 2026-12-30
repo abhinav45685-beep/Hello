@@ -1296,7 +1296,25 @@ export default {
             }
           );
           if (!response.ok) {
-            throw new Error(response.status === 429 ? "AI research is temporarily rate-limited. Please try again shortly." : "The research provider could not complete this search. Please try again.");
+            const upstreamText = await readBoundedText(response.body, 12 * 1024, controller.signal).catch(() => "");
+            let providerMessage = "";
+            try {
+              const providerError = JSON.parse(upstreamText);
+              providerMessage = typeof providerError?.error?.message === "string"
+                ? sanitizeLogText(providerError.error.message, 240)
+                : "";
+            } catch {}
+            if (response.status === 429) {
+              throw new Error("AI research is temporarily rate-limited. Please try again shortly.");
+            }
+            if (response.status === 403 || response.status === 401) {
+              throw new Error("The AI provider rejected the configured API key or its permissions. Check the Gemini API key in Cloudflare Worker secrets.");
+            }
+            if (response.status === 404) {
+              throw new Error("The configured Gemini research model is unavailable. The backend needs a supported model name.");
+            }
+            throw new Error("Research provider error (HTTP " + response.status + ")" +
+              (providerMessage ? ": " + providerMessage : ". Please check the Gemini API configuration."));
           }
           if (!(response.headers.get("Content-Type") || "").toLowerCase().includes("application/json")) throw new Error("Invalid response from research provider.");
           raw = await readBoundedText(response.body, 96 * 1024, controller.signal);
