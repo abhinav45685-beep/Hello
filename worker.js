@@ -685,7 +685,7 @@ export class DailyBudget {
     try { body = await request.json(); } catch { return new Response("Bad request", { status: 400 }); }
 
     if (path === "/consume") {
-      if (!body || typeof body.day !== "string" || !/^\\d{4}-\\d{2}-\\d{2}$/.test(body.day) ||
+      if (!body || typeof body.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(body.day) ||
           !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 10000) {
         return new Response("Bad request", { status: 400 });
       }
