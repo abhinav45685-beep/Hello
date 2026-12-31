@@ -868,7 +868,8 @@ export class DailyBudget {
     if (path === "/monitor-list") {
       if (!body || !["frontend","backend","all"].includes(body.target)) return new Response("Bad request", { status: 400 });
       const rows = body.target === "all" ? this.sql.exec("SELECT target, checked_at, status, latency_ms, http_status, error FROM streamx_monitor_checks ORDER BY id DESC LIMIT 2000").toArray() : this.sql.exec("SELECT target, checked_at, status, latency_ms, http_status, error FROM streamx_monitor_checks WHERE target = ? ORDER BY id DESC LIMIT 1000", body.target).toArray();
-      return Response.json({ checks: rows });
+      const summary = this.sql.exec("SELECT target, COUNT(*) AS total, SUM(CASE WHEN status = 'UP' THEN 1 ELSE 0 END) AS up FROM streamx_monitor_checks WHERE checked_at >= ? GROUP BY target", new Date(Date.now() - 30 * 86400000).toISOString()).toArray();
+      return Response.json({ checks: rows, summary });
     }
     return new Response("Not found", { status: 404 });
   }
@@ -1320,7 +1321,7 @@ export default {
         if(!await verifyAdminSessionToken(body.token,ip,env))return json({error:"Admin session expired. Sign in again."},401,cors);
         if(body.action==="check")return json({results:await runSitePulseChecks(env)},200,{...cors,"Cache-Control":"no-store"});
         const data=await readSitePulseChecks(env),checks=Array.isArray(data.checks)?data.checks:[],now=Date.now(),targets={};
-        for(const target of ["frontend","backend"]){const rows=checks.filter(x=>x.target===target),recent=rows.filter(x=>Date.parse(x.checked_at)>=now-30*86400000),up=recent.filter(x=>x.status==="UP").length;targets[target]={latest:rows[0]||null,uptime30d:recent.length?Math.round(up/recent.length*10000)/100:null,checks30d:recent.length,history:rows.slice(0,100)}}
+        for(const target of ["frontend","backend"]){const rows=checks.filter(x=>x.target===target),summary=(data.summary||[]).find(x=>x.target===target),total=Number(summary?.total||0),up=Number(summary?.up||0);targets[target]={latest:rows[0]||null,uptime30d:total?Math.round(up/total*10000)/100:null,checks30d:total,history:rows.slice(0,100)}}
         return json({targets},200,{...cors,"Cache-Control":"no-store"});
       }catch{return json({error:"Could not load SitePulse monitoring data."},503,cors)}
     }
