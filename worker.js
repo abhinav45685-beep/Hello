@@ -171,6 +171,20 @@ async function consumeResearchDailyBudget(env) {
     : { allowed: false, retryAfter: secondsUntilUtcMidnight() };
 }
 
+async function adminLoginGuard(env, ip, action) {
+  if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") throw Object.assign(new Error("Admin login protection unavailable"), { status: 503 });
+  const id = env.DAILY_BUDGET.idFromName("streamx-global-daily-budget");
+  const stub = env.DAILY_BUDGET.get(id);
+  const response = await stub.fetch("https://daily-budget.internal/admin-login-guard", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ip, action, now: Date.now() }),
+  });
+  if (!response.ok) throw new Error("Admin login protection unavailable");
+  const result = await response.json();
+  if (!result || typeof result.allowed !== "boolean") throw new Error("Invalid admin login guard response");
+  return result;
+}
+
 function normalizeOrigin(entry) {
   if (!entry || entry === "*") return null;
   try {
@@ -704,6 +718,7 @@ export class DailyBudget {
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS daily_ai_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS daily_research_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS admin_login_attempts (ip TEXT PRIMARY KEY, failures INTEGER NOT NULL, window_started INTEGER NOT NULL, locked_until INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_site_data (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS streamx_show_requests (request_id TEXT PRIMARY KEY, recipient_hash TEXT NOT NULL, show_name TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)");
@@ -739,6 +754,38 @@ export class DailyBudget {
         body.day, body.limit
       ).toArray();
       return Response.json({ allowed: rows.length === 1 });
+    }
+
+    if (path === "/admin-login-guard") {
+      if (!body || typeof body.ip !== "string" || !body.ip || body.ip.length > 64 ||
+          !["check", "fail", "success"].includes(body.action) || !Number.isSafeInteger(body.now)) {
+        return new Response("Bad request", { status: 400 });
+      }
+      const now = body.now;
+      this.sql.exec("DELETE FROM admin_login_attempts WHERE window_started < ? AND locked_until < ?", now - 86400000, now);
+      const rows = this.sql.exec("SELECT failures, window_started, locked_until FROM admin_login_attempts WHERE ip = ?", body.ip).toArray();
+      const current = rows[0];
+      if (body.action === "success") {
+        this.sql.exec("DELETE FROM admin_login_attempts WHERE ip = ?", body.ip);
+        return Response.json({ allowed: true });
+      }
+      if (current && current.locked_until > now) {
+        return Response.json({ allowed: false, retryAfter: Math.max(1, Math.ceil((current.locked_until - now) / 1000)) });
+      }
+      if (body.action === "check") {
+        if (current && current.window_started + 900000 <= now) this.sql.exec("DELETE FROM admin_login_attempts WHERE ip = ?", body.ip);
+        return Response.json({ allowed: true });
+      }
+      const activeWindow = current && current.window_started + 900000 > now;
+      const failures = activeWindow ? current.failures + 1 : 1;
+      const windowStarted = activeWindow ? current.window_started : now;
+      const lockedUntil = failures >= 5 ? now + 900000 : 0;
+      this.sql.exec(
+        "INSERT INTO admin_login_attempts (ip, failures, window_started, locked_until) VALUES (?, ?, ?, ?) " +
+        "ON CONFLICT(ip) DO UPDATE SET failures = excluded.failures, window_started = excluded.window_started, locked_until = excluded.locked_until",
+        body.ip, failures, windowStarted, lockedUntil
+      );
+      return Response.json({ allowed: lockedUntil === 0, retryAfter: lockedUntil ? 900 : 0 });
     }
 
     if (path === "/site-read") {
@@ -947,6 +994,8 @@ export default {
         if (!env.ADMIN_PASSWORD || !env.TURNSTILE_SECRET_KEY) {
           return json({ error: "Admin login is not configured yet. Set ADMIN_PASSWORD as a Worker secret." }, 503, cors);
         }
+        const guard = await adminLoginGuard(env, ip, "check");
+        if (!guard.allowed) return json({ error: "Too many failed sign-in attempts. Try again later." }, 429, { ...cors, "Retry-After": String(guard.retryAfter || 900) });
         const encoder = new TextEncoder();
         const [providedHash, expectedHash] = await Promise.all([
           crypto.subtle.digest("SHA-256", encoder.encode(body.password)),
@@ -956,7 +1005,12 @@ export default {
         const expected = new Uint8Array(expectedHash);
         let mismatch = 0;
         for (let i = 0; i < expected.length; i++) mismatch |= provided[i] ^ expected[i];
-        if (mismatch !== 0) return json({ error: "Incorrect admin password." }, 401, cors);
+        if (mismatch !== 0) {
+          const failed = await adminLoginGuard(env, ip, "fail");
+          if (!failed.allowed) return json({ error: "Too many failed sign-in attempts. Try again later." }, 429, { ...cors, "Retry-After": String(failed.retryAfter || 900) });
+          return json({ error: "Incorrect admin password." }, 401, cors);
+        }
+        await adminLoginGuard(env, ip, "success");
         const token = await createAdminSessionToken(ip, env);
         return json({ ok: true, token, expiresIn: ADMIN_SESSION_TTL_MS }, 200, cors);
       } catch (err) {
@@ -1441,6 +1495,10 @@ export default {
           return json({ error: "Show research is being set up. Please try again later." }, 503, cors);
         }
         const showName = body.showName.trim().replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 120);
+        let researchBudget;
+        try { researchBudget = await consumeResearchDailyBudget(env); }
+        catch { return json({ error: "Research is temporarily unavailable. Please try again later." }, 503, cors); }
+        if (!researchBudget.allowed) return json({ error: "Today's show research limit has been reached. Please try again tomorrow." }, 429, { ...cors, "Retry-After": String(researchBudget.retryAfter || 3600) });
         // Fully independent research flow: show name + fixed prompt -> dedicated Gemini key.
         // No chatbot verification/session or shared usage counters are involved.
         const controller = new AbortController();
