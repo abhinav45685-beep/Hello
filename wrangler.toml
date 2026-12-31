@@ -2,6 +2,9 @@ name = "hello"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 
+[triggers]
+crons = ["*/5 * * * *"]
+
 # Approximate per-location rate limit: 10 requests per client IP per 60 seconds.
 # Pair with Cloudflare WAF / custom rate-limiting rules at the zone/hostname edge.
 [[ratelimits]]
