@@ -835,7 +835,7 @@ export class DailyBudget {
     }
 
     if (path === "/list") {
-      if (!body || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 100 ||
+      if (!body || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 1000 ||
           (body.kind !== "all" && body.kind !== "chat" && body.kind !== "show" && body.kind !== "visitor" && body.kind !== "request")) {
         return new Response("Bad request", { status: 400 });
       }
