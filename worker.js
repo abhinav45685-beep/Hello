@@ -172,7 +172,7 @@ async function consumeResearchDailyBudget(env) {
 }
 
 async function adminLoginGuard(env, ip, action) {
-  if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") throw new Error("Admin login protection unavailable");
+  if (!env?.DAILY_BUDGET || typeof env.DAILY_BUDGET.idFromName !== "function") throw Object.assign(new Error("Admin login protection unavailable"), { status: 503 });
   const id = env.DAILY_BUDGET.idFromName("streamx-global-daily-budget");
   const stub = env.DAILY_BUDGET.get(id);
   const response = await stub.fetch("https://daily-budget.internal/admin-login-guard", {
