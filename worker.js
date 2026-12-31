@@ -821,7 +821,7 @@ export class DailyBudget {
       return Response.json({ messages: rows.map(row => ({ id: row.id, title: row.title, message: row.message, createdAt: row.created_at })) });
     }
     if (path === "/append") {
-      if (!body || !["chat", "show"].includes(body.kind) || typeof body.payload !== "object" ||
+      if (!body || !["chat", "show", "visitor", "request"].includes(body.kind) || typeof body.payload !== "object" ||
           body.payload === null || Array.isArray(body.payload) || typeof body.createdAt !== "string" ||
           body.createdAt.length > 40) return new Response("Bad request", { status: 400 });
       const payload = JSON.stringify(body.payload);
@@ -830,13 +830,13 @@ export class DailyBudget {
         "INSERT INTO streamx_inbox (kind, created_at, payload) VALUES (?, ?, ?)",
         body.kind, body.createdAt, payload
       );
-      this.sql.exec("DELETE FROM streamx_inbox WHERE id NOT IN (SELECT id FROM streamx_inbox ORDER BY id DESC LIMIT 500)");
+      this.sql.exec("DELETE FROM streamx_inbox WHERE id NOT IN (SELECT id FROM streamx_inbox ORDER BY id DESC LIMIT 3000)");
       return Response.json({ ok: true });
     }
 
     if (path === "/list") {
       if (!body || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 100 ||
-          (body.kind !== "all" && body.kind !== "chat" && body.kind !== "show")) {
+          (body.kind !== "all" && body.kind !== "chat" && body.kind !== "show" && body.kind !== "visitor" && body.kind !== "request")) {
         return new Response("Bad request", { status: 400 });
       }
       const rows = body.kind === "all"
@@ -982,6 +982,39 @@ export default {
       return json({ error: "Service temporarily unavailable" }, 503, cors);
     }
 
+
+    if (requestPath === "/track-event") {
+      try {
+        const body = await readBoundedJson(request);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).some((key) => !["visitorId", "page"].includes(key)) ||
+            typeof body.visitorId !== "string" || !/^[a-f0-9-]{20,80}$/i.test(body.visitorId) ||
+            typeof body.page !== "string" || body.page.length > 100) {
+          return json({ error: "Invalid analytics event." }, 400, cors);
+        }
+        const visitorHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("streamx:" + body.visitorId));
+        const visitorId = Array.from(new Uint8Array(visitorHash), b => b.toString(16).padStart(2, "0")).join("").slice(0, 24);
+        await storeAdminInboxRecord(env, "visitor", {
+          visitorId,
+          page: sanitizeLogText(body.page, 100),
+          device: /tablet/i.test(request.headers.get("User-Agent") || "") ? "Tablet" :
+            /mobile|android|iphone/i.test(request.headers.get("User-Agent") || "") ? "Mobile" : "Desktop"
+        });
+        return json({ ok: true }, 202, { ...cors, "Cache-Control": "no-store" });
+      } catch {
+        return json({ error: "Analytics temporarily unavailable." }, 503, cors);
+      }
+    }
+ 
+    if (["/request-show", "/resolve-link", "/chat", "/research", "/report"].includes(requestPath)) {
+      try {
+        const rawVisitor = ip + "|" + (request.headers.get("User-Agent") || "").slice(0, 180);
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("streamx-request:" + rawVisitor));
+        const visitorId = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("").slice(0, 24);
+        const action = ({ "/request-show": "Show request", "/resolve-link": "Playback request", "/chat": "AI chat", "/research": "AI research", "/report": "Problem report" })[requestPath];
+        await storeAdminInboxRecord(env, "request", { visitorId, action });
+      } catch {}
+    }
 
     if (requestPath === "/admin-login") {
       try {
@@ -1233,6 +1266,43 @@ export default {
       } catch (err) {
         const status = Number.isInteger(err?.status) ? err.status : 500;
         return json({ error: status === 413 ? "Request too large." : "Could not update site content." }, status, cors);
+      }
+    }
+    if (requestPath === "/admin-analytics") {
+      try {
+        const body = await readBoundedJson(request);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).some(key => key !== "token") ||
+            typeof body.token !== "string" || body.token.length > 2048) {
+          return json({ error: "Invalid admin session." }, 400, cors);
+        }
+        if (!await verifyAdminSessionToken(body.token, ip, env)) {
+          return json({ error: "Admin session expired. Sign in again." }, 401, cors);
+        }
+        const data = await callShowInboxDO(env, "/list", { kind: "all", limit: 500 });
+        const records = (data.records || []).filter(item => item.kind === "visitor" || item.kind === "request");
+        const since = Date.now() - 30 * 86400000;
+        const recent = records.filter(item => Date.parse(item.createdAt) >= since);
+        const today = new Date().toISOString().slice(0, 10);
+        const visitsToday = recent.filter(item => item.kind === "visitor" && String(item.createdAt).slice(0, 10) === today).length;
+        const uniqueVisitors = new Set(recent.filter(item => item.kind === "visitor").map(item => item.payload?.visitorId).filter(Boolean)).size;
+        const requests = {};
+        for (const item of recent.filter(item => item.kind === "request")) {
+          const key = item.payload?.action || "Other";
+          requests[key] = (requests[key] || 0) + 1;
+        }
+        return json({
+          totals: { pageViews30d: recent.filter(item => item.kind === "visitor").length, uniqueVisitors30d: uniqueVisitors, visitsToday },
+          requests,
+          events: recent.slice(0, 100).map(item => ({
+            type: item.kind === "visitor" ? "Page visit" : (item.payload?.action || "Request"),
+            page: item.kind === "visitor" ? item.payload?.page : "",
+            device: item.kind === "visitor" ? item.payload?.device : "",
+            time: item.createdAt
+          }))
+        }, 200, { ...cors, "Cache-Control": "no-store" });
+      } catch {
+        return json({ error: "Could not load visitor analytics." }, 503, cors);
       }
     }
     if (requestPath === "/admin-inbox") {
