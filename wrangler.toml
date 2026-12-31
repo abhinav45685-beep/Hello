@@ -18,6 +18,7 @@ LOG_CHATS = "true"
 LOG_IP = "false"
 TURNSTILE_EXPECTED_ACTION = "streamx_chat"
 DAILY_AI_BUDGET = "250"
+RESEARCH_DAILY_BUDGET = "30"
 
 # Shared, atomic daily AI counter across all Worker isolates and locations.
 [[durable_objects.bindings]]
